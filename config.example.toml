@@ -1,0 +1,67 @@
+# LibreOkey Authoritative Server Configuration Example
+#
+# Copy this file to `config.toml` and pass `--config config.toml` (or set
+# `LIBREOKEY_CONFIG=/path/to/config.toml`). Every value below can also be
+# overridden via `LIBREOKEY_*` environment variables (see `.env.example`).
+
+[server]
+# Socket address (`ip:port`) to listen on.
+bind_addr = "0.0.0.0:8443"
+# Display name advertised to clients in `ServerHello` and `GET /healthz`.
+server_name = "LibreOkey Community Server"
+# Keep `false` for community self-hosted servers; `true` is reserved for official instances.
+is_official = false
+# Enabled Okey variants advertised during handshake (`classic`, `okey101`, ...).
+supported_variants = ["classic", "okey101"]
+# Maximum concurrent WebSocket client connections before rejecting with HTTP 503.
+max_connections = 2048
+# Recommended client heartbeat ping interval in seconds.
+heartbeat_interval_secs = 30
+# Maximum seconds to drain active connections on SIGINT/SIGTERM.
+graceful_shutdown_secs = 15
+
+[tls]
+# TLS termination mode:
+# - "rustls": terminate TLS directly inside libreokey-server using PEM files below.
+# - "reverse_proxy": bind plain TCP behind Caddy, Nginx, or Traefik handling TLS.
+mode = "rustls"
+cert_path = "/etc/libreokey/tls/fullchain.pem"
+key_path = "/etc/libreokey/tls/privkey.pem"
+
+[database]
+# PostgreSQL connection URI. Can be overridden by `LIBREOKEY_DATABASE_URL` or `DATABASE_URL`.
+url = "postgres://libreokey:change-me@127.0.0.1:5432/libreokey"
+max_connections = 20
+min_connections = 2
+connect_timeout_secs = 10
+# Automatically apply embedded SQLx migrations (`migrations/`) at startup.
+run_migrations_on_startup = true
+
+[auth]
+# Lightweight Proof-of-Work leading-zero bit difficulty for registration (`0` disables PoW).
+pow_difficulty = 16
+# Maximum account registrations allowed per IP prefix per hour.
+register_rate_limit_per_hour = 10
+# Days of inactivity before dormant accounts are eligible for cleanup (default: 180 = 6 months).
+# Self-hosted operators can tune this freely (1..=65535).
+inactive_account_ttl_days = 180
+# Authenticated session bearer token lifetime in hours (720 = 30 days).
+session_ttl_hours = 720
+
+[matchmaking]
+# Default per-turn timeout in seconds (5..=300).
+turn_timeout_secs = 30
+# Grace window in seconds before a disconnected seat is temporarily taken over by AI.
+disconnect_grace_secs = 60
+# Clean unranked/training matches required before joining Ranked matchmaking.
+training_matches_required = 10
+# Prevent players sharing the same network prefix from matching at Ranked tables.
+enforce_same_network_ranked_block = true
+
+[anti_cheat]
+# Normalized collusion risk threshold in (0.0, 1.0] triggering shadow-queue routing.
+collusion_threshold = 0.85
+# Route suspected colluding accounts into an isolated shadow queue instead of public Ranked.
+shadow_queue_enabled = true
+# Consecutive clean matches required to recover full trust score.
+trust_recovery_clean_matches = 15

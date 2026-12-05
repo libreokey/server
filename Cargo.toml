@@ -1,0 +1,46 @@
+[package]
+name = "libreokey-server"
+version = "0.1.0"
+edition = "2024"
+description = "Authoritative Rust multiplayer game server, PostgreSQL persistence, and self-hosting runtime for LibreOkey"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/libreokey/server"
+
+[lib]
+name = "libreokey_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "libreokey-server"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+libreokey-core = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-protocol = { git = "https://github.com/libreokey/core.git", branch = "main" }
+
+axum = { version = "0.8", features = ["ws", "json"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+chrono = { version = "0.4", features = ["serde"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+rcgen = "0.13"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
