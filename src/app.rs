@@ -1,0 +1,249 @@
+//! Shared application state, health/readiness probes, and Axum HTTP/WebSocket router.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::extract::{State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use libreokey_protocol::PROTOCOL_VERSION;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::config::ServerConfig;
+use crate::db::DatabasePool;
+use crate::ws::{self, SERVER_VERSION};
+
+/// Observed connectivity state of the server's PostgreSQL backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseStatus {
+    /// PostgreSQL responded cleanly to a liveness query.
+    Connected,
+    /// PostgreSQL is configured but currently unreachable or failing health checks.
+    Unavailable,
+    /// Server is running without a database pool attached (e.g. unit/integration test harness).
+    Unconfigured,
+}
+
+/// Asynchronous database readiness probe abstraction.
+///
+/// Decoupling readiness checks behind a trait allows [`build_router`] and `/healthz` / `/readyz`
+/// endpoints to be tested thoroughly without requiring a live PostgreSQL daemon.
+pub trait DatabaseProbe: Send + Sync {
+    /// Probes database availability and returns the observed [`DatabaseStatus`].
+    fn check(&self) -> Pin<Box<dyn Future<Output = DatabaseStatus> + Send + '_>>;
+}
+
+impl DatabaseProbe for DatabasePool {
+    fn check(&self) -> Pin<Box<dyn Future<Output = DatabaseStatus> + Send + '_>> {
+        Box::pin(async move {
+            match self.health_check().await {
+                Ok(()) => DatabaseStatus::Connected,
+                Err(err) => {
+                    warn!(error = %err, "database health check failed");
+                    DatabaseStatus::Unavailable
+                }
+            }
+        })
+    }
+}
+
+/// Fixed-result [`DatabaseProbe`] useful for unit tests and in-process integration suites.
+#[derive(Debug, Clone, Copy)]
+pub struct StaticDatabaseProbe(pub DatabaseStatus);
+
+impl DatabaseProbe for StaticDatabaseProbe {
+    fn check(&self) -> Pin<Box<dyn Future<Output = DatabaseStatus> + Send + '_>> {
+        let status = self.0;
+        Box::pin(async move { status })
+    }
+}
+
+/// RAII guard that decrements the active WebSocket connection counter on drop.
+#[derive(Debug)]
+pub struct ConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared state passed to all Axum HTTP and WebSocket handlers.
+#[derive(Clone)]
+pub struct AppState {
+    config: Arc<ServerConfig>,
+    db: Option<DatabasePool>,
+    db_probe: Arc<dyn DatabaseProbe>,
+    active_connections: Arc<AtomicUsize>,
+}
+
+impl AppState {
+    /// Constructs production [`AppState`] backed by a live PostgreSQL [`DatabasePool`].
+    pub fn new(config: Arc<ServerConfig>, db: DatabasePool) -> Self {
+        let db_probe: Arc<dyn DatabaseProbe> = Arc::new(db.clone());
+        Self {
+            config,
+            db: Some(db),
+            db_probe,
+            active_connections: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`]).
+    pub fn without_database(config: Arc<ServerConfig>) -> Self {
+        Self::with_probe(
+            config,
+            Arc::new(StaticDatabaseProbe(DatabaseStatus::Unconfigured)),
+        )
+    }
+
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] implementation for testing.
+    pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
+        Self {
+            config,
+            db: None,
+            db_probe,
+            active_connections: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Returns a reference to the immutable server configuration.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Returns the attached PostgreSQL pool, if configured.
+    pub fn database(&self) -> Option<&DatabasePool> {
+        self.db.as_ref()
+    }
+
+    /// Returns the current number of active WebSocket connections.
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    /// Atomically reserves a connection slot if below `server.max_connections`.
+    pub fn try_acquire_connection(&self) -> Option<ConnectionGuard> {
+        let max = self.config.server.max_connections;
+        let mut current = self.active_connections.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match self.active_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionGuard {
+                        counter: Arc::clone(&self.active_connections),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Executes the configured database readiness probe.
+    pub async fn probe_database(&self) -> DatabaseStatus {
+        self.db_probe.check().await
+    }
+}
+
+/// JSON payload returned by `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    /// Static liveness marker (`"ok"`).
+    pub status: String,
+    /// Wire protocol version supported by this server (`libreokey_protocol::PROTOCOL_VERSION`).
+    pub protocol_version: u16,
+    /// Semantic server version string.
+    pub server_version: String,
+    /// Human-readable server display name from configuration.
+    pub server_name: String,
+    /// `true` for the official LibreOkey server; `false` for community self-hosted instances.
+    pub is_official: bool,
+    /// Current active WebSocket client connections.
+    pub active_connections: usize,
+    /// Current database connectivity status.
+    pub database: DatabaseStatus,
+}
+
+/// JSON payload returned by `GET /readyz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyResponse {
+    /// `"ready"` when all required dependencies are healthy, otherwise `"not_ready"`.
+    pub status: String,
+    /// Current database connectivity status.
+    pub database: DatabaseStatus,
+}
+
+/// Builds the Axum [`Router`] exposing `/healthz`, `/readyz`, and `/ws`.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .route("/ws", get(ws_upgrade_handler))
+        .with_state(state)
+}
+
+async fn healthz_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    let database = state.probe_database().await;
+    let cfg = state.config();
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        server_version: SERVER_VERSION.to_owned(),
+        server_name: cfg.server.server_name.clone(),
+        is_official: cfg.server.is_official,
+        active_connections: state.active_connections(),
+        database,
+    })
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> (StatusCode, Json<ReadyResponse>) {
+    let database = state.probe_database().await;
+    if database == DatabaseStatus::Connected {
+        (
+            StatusCode::OK,
+            Json(ReadyResponse {
+                status: "ready".to_owned(),
+                database,
+            }),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyResponse {
+                status: "not_ready".to_owned(),
+                database,
+            }),
+        )
+    }
+}
+
+async fn ws_upgrade_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    let Some(guard) = state.try_acquire_connection() else {
+        warn!(
+            max_connections = state.config().server.max_connections,
+            "rejecting WebSocket upgrade: server connection capacity reached"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server connection capacity reached",
+        )
+            .into_response();
+    };
+
+    ws.on_upgrade(move |socket| ws::handle_socket(socket, state, guard))
+}

@@ -1,0 +1,59 @@
+# Minimal community self-hosting stack for LibreOkey (PostgreSQL 17 + Authoritative Server).
+#
+# Quick start:
+#   cp .env.example .env
+#   # Edit POSTGRES_PASSWORD and LIBREOKEY_DATABASE_URL in .env
+#   docker compose -f docker-compose.selfhost.yml up -d --build
+#
+# By default the server listens in `reverse_proxy` mode on 127.0.0.1:8443 so you can
+# place Caddy or Nginx in front for automatic HTTPS/WSS. To terminate TLS directly inside
+# libreokey-server, set `LIBREOKEY_TLS_MODE=rustls`, mount your PEM files, and configure
+# `LIBREOKEY_TLS_CERT_PATH` and `LIBREOKEY_TLS_KEY_PATH`.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-libreokey}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-libreokey}
+    volumes:
+      - libreokey_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-libreokey} -d ${POSTGRES_DB:-libreokey}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LIBREOKEY_BIND_ADDR: ${LIBREOKEY_BIND_ADDR:-0.0.0.0:8443}
+      LIBREOKEY_SERVER_NAME: ${LIBREOKEY_SERVER_NAME:-LibreOkey Self-Hosted Server}
+      LIBREOKEY_IS_OFFICIAL: "false"
+      LIBREOKEY_TLS_MODE: ${LIBREOKEY_TLS_MODE:-reverse_proxy}
+      LIBREOKEY_DATABASE_URL: ${LIBREOKEY_DATABASE_URL:-postgres://${POSTGRES_USER:-libreokey}:${POSTGRES_PASSWORD:-change-me-strong-password}@postgres:5432/${POSTGRES_DB:-libreokey}}
+      LIBREOKEY_DATABASE_RUN_MIGRATIONS: ${LIBREOKEY_DATABASE_RUN_MIGRATIONS:-true}
+    ports:
+      - "127.0.0.1:8443:8443"
+    # Uncomment to mount a custom config.toml or direct rustls PEM certificates:
+    # volumes:
+    #   - ./config.toml:/etc/libreokey/config.toml:ro
+    #   - /etc/letsencrypt/live/okey.example.com:/etc/libreokey/tls:ro
+
+volumes:
+  libreokey_pgdata:
