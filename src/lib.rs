@@ -4,11 +4,14 @@
 //! in isolation without requiring a running PostgreSQL instance:
 //! - [`config`]: Official and community self-hosting TOML + `LIBREOKEY_*` configuration and validation
 //! - [`db`]: PostgreSQL connection pool and embedded SQLx migrations (`./migrations`)
+//! - [`auth`]: Email-less central account system, Argon2id credentials, PoW, per-IP rate limiting,
+//!   username conflict suggestions, device-bound sessions, and inactive account cleanup
 //! - [`app`]: Shared [`app::AppState`], health/readiness probes, and Axum HTTP/WebSocket router
 //! - [`ws`]: Authoritative WebSocket session handler speaking `libreokey-protocol` JSON envelopes
 //! - [`tls`]: Direct `rustls` TLS termination, reverse-proxy TCP listener, and graceful shutdown
 
 pub mod app;
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod tls;

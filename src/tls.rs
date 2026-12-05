@@ -1,6 +1,7 @@
 //! TLS termination (`rustls`), reverse-proxy TCP listener, and graceful shutdown handling.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -102,7 +103,7 @@ where
 
             axum_server::bind_rustls(addr, tls_config)
                 .handle(handle)
-                .serve(router.into_make_service())
+                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                 .await?;
             Ok(())
         }
@@ -117,15 +118,18 @@ where
                 "LibreOkey authoritative server listening"
             );
 
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    shutdown.await;
-                    info!(
-                        drain_secs = drain_timeout.as_secs(),
-                        "shutdown signal received; draining reverse-proxy connections"
-                    );
-                })
-                .await?;
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown.await;
+                info!(
+                    drain_secs = drain_timeout.as_secs(),
+                    "shutdown signal received; draining reverse-proxy connections"
+                );
+            })
+            .await?;
             Ok(())
         }
     }
