@@ -5,9 +5,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use libreokey_server::app::{AppState, build_router};
+use libreokey_server::auth::{DEFAULT_CLEANUP_INTERVAL, spawn_inactive_account_cleanup};
 use libreokey_server::config::ServerConfig;
 use libreokey_server::db::DatabasePool;
 use libreokey_server::tls;
+use tokio::sync::watch;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -57,9 +59,32 @@ async fn main() -> ExitCode {
     }
 
     let state = AppState::new(Arc::clone(&config), db.clone());
-    let router = build_router(state);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let serve_result = tls::serve(&config, router, tls::shutdown_signal()).await;
+    let mut cleanup_shutdown_rx = shutdown_rx.clone();
+    let cleanup_handle = spawn_inactive_account_cleanup(
+        Arc::clone(state.auth()),
+        DEFAULT_CLEANUP_INTERVAL,
+        async move {
+            let _ = cleanup_shutdown_rx.wait_for(|&stopped| stopped).await;
+        },
+    );
+
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        tls::shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
+    let router = build_router(state);
+    let mut serve_shutdown_rx = shutdown_rx;
+    let serve_result = tls::serve(&config, router, async move {
+        let _ = serve_shutdown_rx.wait_for(|&stopped| stopped).await;
+    })
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = cleanup_handle.await;
     db.close().await;
 
     match serve_result {

@@ -25,13 +25,17 @@ all = "warn"
 libreokey-core = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-protocol = { git = "https://github.com/libreokey/core.git", branch = "main" }
 
+argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["ws", "json"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 toml = "0.8"

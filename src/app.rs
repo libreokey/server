@@ -1,12 +1,13 @@
-//! Shared application state, health/readiness probes, and Axum HTTP/WebSocket router.
+//! Shared application state, health/readiness probes, client IP resolution, and Axum router.
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::extract::{State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -14,7 +15,8 @@ use libreokey_protocol::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::ServerConfig;
+use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
+use crate::config::{ServerConfig, TlsMode};
 use crate::db::DatabasePool;
 use crate::ws::{self, SERVER_VERSION};
 
@@ -82,6 +84,7 @@ pub struct AppState {
     config: Arc<ServerConfig>,
     db: Option<DatabasePool>,
     db_probe: Arc<dyn DatabaseProbe>,
+    auth: Arc<AuthService>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -89,15 +92,19 @@ impl AppState {
     /// Constructs production [`AppState`] backed by a live PostgreSQL [`DatabasePool`].
     pub fn new(config: Arc<ServerConfig>, db: DatabasePool) -> Self {
         let db_probe: Arc<dyn DatabaseProbe> = Arc::new(db.clone());
+        let auth_store: Arc<dyn AuthStore> = Arc::new(PostgresAuthStore::new(db.clone()));
+        let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
         Self {
             config,
             db: Some(db),
             db_probe,
+            auth,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`]).
+    /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`])
+    /// using an in-memory authentication store.
     pub fn without_database(config: Arc<ServerConfig>) -> Self {
         Self::with_probe(
             config,
@@ -105,12 +112,25 @@ impl AppState {
         )
     }
 
-    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] implementation for testing.
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and an in-memory authentication
+    /// store for testing.
     pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
+        let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryAuthStore::new());
+        let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
+        Self::with_auth(config, db_probe, auth)
+    }
+
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`].
+    pub fn with_auth(
+        config: Arc<ServerConfig>,
+        db_probe: Arc<dyn DatabaseProbe>,
+        auth: Arc<AuthService>,
+    ) -> Self {
         Self {
             config,
             db: None,
             db_probe,
+            auth,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -123,6 +143,11 @@ impl AppState {
     /// Returns the attached PostgreSQL pool, if configured.
     pub fn database(&self) -> Option<&DatabasePool> {
         self.db.as_ref()
+    }
+
+    /// Returns a reference to the central authentication service.
+    pub fn auth(&self) -> &Arc<AuthService> {
+        &self.auth
     }
 
     /// Returns the current number of active WebSocket connections.
@@ -158,6 +183,42 @@ impl AppState {
     pub async fn probe_database(&self) -> DatabaseStatus {
         self.db_probe.check().await
     }
+}
+
+/// Resolves the effective client IP address for rate limiting and session auditing.
+///
+/// Security model:
+/// - Under [`TlsMode::ReverseProxy`], honors the leftmost valid IP in `X-Forwarded-For`
+///   (falling back to `X-Real-IP`), then `peer_addr`.
+/// - Under [`TlsMode::Rustls`], ignores forwarding headers completely so untrusted clients
+///   cannot spoof their IP address to evade rate limits.
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    tls_mode: TlsMode,
+) -> IpAddr {
+    if tls_mode == TlsMode::ReverseProxy {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(first_ip) = xff
+                .split(',')
+                .next()
+                .map(str::trim)
+                .and_then(|raw| raw.parse::<IpAddr>().ok())
+        {
+            return first_ip;
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+        {
+            return real_ip;
+        }
+    }
+
+    peer_addr
+        .map(|addr| addr.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 /// JSON payload returned by `GET /healthz`.
@@ -232,7 +293,12 @@ async fn readyz_handler(State(state): State<AppState>) -> (StatusCode, Json<Read
     }
 }
 
-async fn ws_upgrade_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_upgrade_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
     let Some(guard) = state.try_acquire_connection() else {
         warn!(
             max_connections = state.config().server.max_connections,
@@ -245,5 +311,38 @@ async fn ws_upgrade_handler(ws: WebSocketUpgrade, State(state): State<AppState>)
             .into_response();
     };
 
-    ws.on_upgrade(move |socket| ws::handle_socket(socket, state, guard))
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    let client_ip = resolve_client_ip(&headers, peer_addr, state.config().tls.mode);
+
+    ws.on_upgrade(move |socket| ws::handle_socket(socket, state, client_ip, guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn resolve_client_ip_honors_forwarded_headers_only_in_reverse_proxy_mode() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.42, 10.0.0.1"),
+        );
+        let peer = Some(SocketAddr::from(([127, 0, 0, 1], 54321)));
+
+        assert_eq!(
+            resolve_client_ip(&headers, peer, TlsMode::ReverseProxy),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))
+        );
+        assert_eq!(
+            resolve_client_ip(&headers, peer, TlsMode::Rustls),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
 }
