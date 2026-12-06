@@ -22,8 +22,12 @@ missing_docs = "warn"
 all = "warn"
 
 [dependencies]
+libreokey-101 = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-ai = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-classic = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-core = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-protocol = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-view = { git = "https://github.com/libreokey/core.git", branch = "main" }
 
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["ws", "json"] }
