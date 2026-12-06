@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
 use crate::config::{ServerConfig, TlsMode};
 use crate::db::DatabasePool;
+use crate::match_engine::MatchManager;
 use crate::ws::{self, SERVER_VERSION};
 
 /// Observed connectivity state of the server's PostgreSQL backend.
@@ -85,6 +86,7 @@ pub struct AppState {
     db: Option<DatabasePool>,
     db_probe: Arc<dyn DatabaseProbe>,
     auth: Arc<AuthService>,
+    matches: MatchManager,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -94,11 +96,13 @@ impl AppState {
         let db_probe: Arc<dyn DatabaseProbe> = Arc::new(db.clone());
         let auth_store: Arc<dyn AuthStore> = Arc::new(PostgresAuthStore::new(db.clone()));
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
+        let matches = MatchManager::from_server_config(&config);
         Self {
             config,
             db: Some(db),
             db_probe,
             auth,
+            matches,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -126,11 +130,24 @@ impl AppState {
         db_probe: Arc<dyn DatabaseProbe>,
         auth: Arc<AuthService>,
     ) -> Self {
+        let matches = MatchManager::from_server_config(&config);
+        Self::with_services(config, db_probe, auth, matches)
+    }
+
+    /// Constructs [`AppState`] with custom [`DatabaseProbe`], [`AuthService`], and
+    /// [`MatchManager`] instances (useful for deterministic or fast-timer integration tests).
+    pub fn with_services(
+        config: Arc<ServerConfig>,
+        db_probe: Arc<dyn DatabaseProbe>,
+        auth: Arc<AuthService>,
+        matches: MatchManager,
+    ) -> Self {
         Self {
             config,
             db: None,
             db_probe,
             auth,
+            matches,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -148,6 +165,11 @@ impl AppState {
     /// Returns a reference to the central authentication service.
     pub fn auth(&self) -> &Arc<AuthService> {
         &self.auth
+    }
+
+    /// Returns a reference to the authoritative multiplayer [`MatchManager`].
+    pub fn matches(&self) -> &MatchManager {
+        &self.matches
     }
 
     /// Returns the current number of active WebSocket connections.

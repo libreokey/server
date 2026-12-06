@@ -8,10 +8,12 @@ use libreokey_protocol::{
     AccountId, ClientEnvelope, ClientMessage, ErrorCode, HeartbeatPong, ProtocolError,
     ProtocolErrorPayload, ServerEnvelope, ServerHello, ServerMessage, decode_json,
 };
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use crate::app::{AppState, ConnectionGuard};
+use crate::match_engine::{ConnectionId, MatchManager, PlayerIdentity, SeatSender};
 
 /// Current semantic server version reported in [`ServerHello`] and `/healthz`.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,9 +26,19 @@ struct AuthenticatedSession {
     username: String,
 }
 
+impl AuthenticatedSession {
+    fn player_identity(&self) -> PlayerIdentity {
+        PlayerIdentity {
+            account_id: self.account_id.clone(),
+            username: self.username.clone(),
+        }
+    }
+}
+
 /// Per-connection handshake and authentication state for a WebSocket client.
 #[derive(Debug)]
 struct SessionContext {
+    conn_id: ConnectionId,
     client_ip: IpAddr,
     handshake_completed: bool,
     client_version: Option<String>,
@@ -35,8 +47,9 @@ struct SessionContext {
 }
 
 impl SessionContext {
-    fn new(client_ip: IpAddr) -> Self {
+    fn new(conn_id: ConnectionId, client_ip: IpAddr) -> Self {
         Self {
+            conn_id,
             client_ip,
             handshake_completed: false,
             client_version: None,
@@ -56,60 +69,128 @@ impl SessionContext {
     }
 }
 
+/// RAII guard notifying [`MatchManager`] when this WebSocket session drops or closes, ensuring
+/// disconnect grace timers start reliably even on abrupt task cancellation.
+struct DisconnectGuard {
+    matches: MatchManager,
+    conn_id: ConnectionId,
+    account_id: Option<AccountId>,
+}
+
+impl DisconnectGuard {
+    fn new(matches: MatchManager, conn_id: ConnectionId) -> Self {
+        Self {
+            matches,
+            conn_id,
+            account_id: None,
+        }
+    }
+
+    fn bind_account(&mut self, account_id: AccountId) {
+        if let Some(prev) = self.account_id.replace(account_id.clone())
+            && prev != account_id
+        {
+            self.matches.on_player_disconnected(&prev, self.conn_id);
+        }
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if let Some(account_id) = self.account_id.take() {
+            self.matches
+                .on_player_disconnected(&account_id, self.conn_id);
+        }
+    }
+}
+
 /// Runs the authoritative WebSocket message loop for a single connected client.
 ///
 /// Holds `guard` for the full lifetime of the connection so active connection metrics
-/// decrement automatically when the socket closes or errors.
+/// decrement automatically when the socket closes or errors, and uses a unique [`ConnectionId`]
+/// so a stale dropped socket never disconnects a newer reconnected socket for the same account.
 pub async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     client_ip: IpAddr,
     _guard: ConnectionGuard,
 ) {
-    let mut ctx = SessionContext::new(client_ip);
+    let conn_id = state.matches().allocate_connection_id();
+    let mut ctx = SessionContext::new(conn_id, client_ip);
+    let mut disconnect_guard = DisconnectGuard::new(state.matches().clone(), conn_id);
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ServerEnvelope>();
+
     debug!(
+        conn_id = conn_id.0,
         active_connections = state.active_connections(),
         client_ip = %client_ip,
         "accepted WebSocket session"
     );
 
-    while let Some(frame) = socket.recv().await {
-        match frame {
-            Ok(Message::Text(text)) => {
-                let response = handle_text_frame(&text, &state, &mut ctx).await;
-                if send_envelope(&mut socket, &response).await.is_err() {
-                    break;
+    loop {
+        tokio::select! {
+            biased;
+            maybe_outbound = outbound_rx.recv() => {
+                match maybe_outbound {
+                    Some(envelope) => {
+                        if send_envelope(&mut socket, &envelope).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
                 }
             }
-            Ok(Message::Binary(_)) => {
-                let response = ServerEnvelope::new(ServerMessage::Error(
-                    ProtocolErrorPayload::from_code(ErrorCode::MalformedMessage)
-                        .with_detail("expected_frame", "utf8_json_text"),
-                ));
-                if send_envelope(&mut socket, &response).await.is_err() {
+            maybe_frame = socket.recv() => {
+                let Some(frame) = maybe_frame else {
                     break;
+                };
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        handle_text_frame(
+                            &text,
+                            &state,
+                            &mut ctx,
+                            &mut disconnect_guard,
+                            &outbound_tx,
+                        )
+                        .await;
+                    }
+                    Ok(Message::Binary(_)) => {
+                        let response = ServerEnvelope::new(ServerMessage::Error(
+                            ProtocolErrorPayload::from_code(ErrorCode::MalformedMessage)
+                                .with_detail("expected_frame", "utf8_json_text"),
+                        ));
+                        let _ = outbound_tx.send(response);
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Pong(_)) => {
+                        trace!("received WebSocket pong");
+                    }
+                    Ok(Message::Close(_)) => {
+                        debug!(conn_id = conn_id.0, "client closed WebSocket session");
+                        break;
+                    }
+                    Err(err) => {
+                        debug!(
+                            conn_id = conn_id.0,
+                            error = %err,
+                            "WebSocket receive error; closing session"
+                        );
+                        break;
+                    }
                 }
-            }
-            Ok(Message::Ping(payload)) => {
-                if socket.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-            }
-            Ok(Message::Pong(_)) => {
-                trace!("received WebSocket pong");
-            }
-            Ok(Message::Close(_)) => {
-                debug!("client closed WebSocket session");
-                break;
-            }
-            Err(err) => {
-                debug!(error = %err, "WebSocket receive error; closing session");
-                break;
             }
         }
     }
 
+    drop(disconnect_guard);
+
     debug!(
+        conn_id = conn_id.0,
         client_ip = %ctx.client_ip,
         handshake_completed = ctx.handshake_completed,
         client_version = ctx.client_version.as_deref().unwrap_or("unknown"),
@@ -128,12 +209,15 @@ pub async fn handle_socket(
     );
 }
 
-/// Decodes a single UTF-8 JSON protocol frame and builds the authoritative [`ServerEnvelope`] reply.
+/// Decodes a single UTF-8 JSON protocol frame and queues the authoritative [`ServerEnvelope`]
+/// response (and any multi-seat fan-out) onto outbound WebSocket channels.
 async fn handle_text_frame(
     raw: &str,
     state: &AppState,
     ctx: &mut SessionContext,
-) -> ServerEnvelope {
+    disconnect_guard: &mut DisconnectGuard,
+    outbound_tx: &SeatSender,
+) {
     let envelope = match decode_json::<ClientEnvelope>(raw) {
         Ok(env) => env,
         Err(ProtocolError::UnsupportedProtocolVersion { expected, received }) => {
@@ -144,13 +228,15 @@ async fn handle_text_frame(
             let payload = ProtocolErrorPayload::from_code(ErrorCode::UnsupportedProtocolVersion)
                 .with_detail("expected", expected.to_string())
                 .with_detail("received", received.to_string());
-            return ServerEnvelope::new(ServerMessage::Error(payload));
+            let _ = outbound_tx.send(ServerEnvelope::new(ServerMessage::Error(payload)));
+            return;
         }
         Err(err) => {
             debug!(error = %err, "rejected malformed client frame");
-            return ServerEnvelope::new(ServerMessage::Error(ProtocolErrorPayload::from_code(
-                ErrorCode::MalformedMessage,
+            let _ = outbound_tx.send(ServerEnvelope::new(ServerMessage::Error(
+                ProtocolErrorPayload::from_code(ErrorCode::MalformedMessage),
             )));
+            return;
         }
     };
 
@@ -177,88 +263,177 @@ async fn handle_text_frame(
                 pow_difficulty: config.auth.pow_difficulty,
                 inactive_account_ttl_days: config.inactive_account_ttl_days_u16(),
             };
-            ServerEnvelope::reply(request_id, reply)
+            let _ = outbound_tx.send(ServerEnvelope::reply(request_id, reply));
         }
         ClientMessage::HeartbeatPing(ping) => {
             let pong = HeartbeatPong {
                 client_time_ms: ping.client_time_ms,
                 server_time_ms: current_unix_time_ms(),
             };
-            ServerEnvelope::reply(request_id, pong)
+            let _ = outbound_tx.send(ServerEnvelope::reply(request_id, pong));
         }
         ClientMessage::RegisterAccount(req) => {
-            match state.auth().register_account(req, ctx.client_ip).await {
+            let reply = match state.auth().register_account(req, ctx.client_ip).await {
                 Ok(registered) => {
                     ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
                     );
+                    disconnect_guard.bind_account(registered.account_id.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
-            }
+            };
+            let _ = outbound_tx.send(reply);
         }
         ClientMessage::LoginAccount(req) => {
-            match state.auth().login_account(req, ctx.client_ip).await {
+            let reply = match state.auth().login_account(req, ctx.client_ip).await {
                 Ok(authenticated) => {
                     ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
                     );
+                    disconnect_guard.bind_account(authenticated.account_id.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
-            }
+            };
+            let _ = outbound_tx.send(reply);
         }
         ClientMessage::RecoverAccount(req) => {
-            match state.auth().recover_account(req, ctx.client_ip).await {
+            let reply = match state.auth().recover_account(req, ctx.client_ip).await {
                 Ok(registered) => {
                     ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
                     );
+                    disconnect_guard.bind_account(registered.account_id.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
-            }
+            };
+            let _ = outbound_tx.send(reply);
         }
         ClientMessage::ResumeSession(req) => {
-            match state.auth().resume_session(req, ctx.client_ip).await {
+            let reply = match state.auth().resume_session(req, ctx.client_ip).await {
                 Ok(authenticated) => {
                     ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
                     );
+                    disconnect_guard.bind_account(authenticated.account_id.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
-            }
+            };
+            let _ = outbound_tx.send(reply);
+        }
+        ClientMessage::CreateTable(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().create_table(
+                session.player_identity(),
+                ctx.conn_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::JoinTable(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().join_table(
+                session.player_identity(),
+                ctx.conn_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::LeaveTable(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state
+                .matches()
+                .leave_table(&session.account_id, outbound_tx.clone(), req, request_id);
+        }
+        ClientMessage::StartTableMatch(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().start_table_match(
+                &session.account_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::SubmitAction(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().submit_action(
+                &session.account_id,
+                ctx.conn_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::ReconnectTable(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().reconnect_table(
+                &session.account_id,
+                ctx.conn_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
         }
         ClientMessage::ListTables(_)
-        | ClientMessage::CreateTable(_)
-        | ClientMessage::JoinTable(_)
         | ClientMessage::JoinByRoomCode(_)
-        | ClientMessage::LeaveTable(_)
-        | ClientMessage::StartTableMatch(_)
-        | ClientMessage::SubmitAction(_)
-        | ClientMessage::ReconnectTable(_)
         | ClientMessage::SendQuickChat(_)
         | ClientMessage::SetSeatMute(_) => {
-            let Some(session) = ctx.authenticated.as_ref() else {
-                return ServerEnvelope::reply(request_id, ErrorCode::Unauthorized);
+            let Some(_session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
             };
-            if let Err(err) = state.auth().touch_activity(session.account_uuid).await {
-                warn!(
-                    error = %err,
-                    account_id = %session.account_uuid,
-                    "failed updating account activity timestamp"
-                );
-            }
             let payload = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound)
                 .with_detail("reason", "lobby_service_pending");
-            ServerEnvelope::reply(request_id, payload)
+            let _ = outbound_tx.send(ServerEnvelope::reply(request_id, payload));
         }
     }
+}
+
+async fn require_authenticated(
+    ctx: &SessionContext,
+    state: &AppState,
+    request_id: Option<libreokey_protocol::RequestId>,
+    outbound_tx: &SeatSender,
+) -> Option<AuthenticatedSession> {
+    let Some(session) = ctx.authenticated.clone() else {
+        let _ = outbound_tx.send(ServerEnvelope::reply(request_id, ErrorCode::Unauthorized));
+        return None;
+    };
+    if let Err(err) = state.auth().touch_activity(session.account_uuid).await {
+        warn!(
+            error = %err,
+            account_id = %session.account_uuid,
+            "failed updating account activity timestamp"
+        );
+    }
+    Some(session)
 }
 
 async fn send_envelope(socket: &mut WebSocket, envelope: &ServerEnvelope) -> Result<(), ()> {

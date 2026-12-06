@@ -1,0 +1,1139 @@
+//! Concurrent authoritative [`MatchManager`] coordinating tables, zero-leakage fan-out,
+//! turn timeouts, disconnect grace timers, and server-side AI turn execution.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use libreokey_core::Seat;
+use libreokey_protocol::{
+    AccountId, CreateTable, ErrorCode, JoinTable, LeaveTable, ProtocolErrorPayload, ReconnectTable,
+    RequestId, ServerEnvelope, StartTableMatch, SubmitAction, TableId, TableKind, TableSnapshot,
+};
+use tokio::runtime::Handle;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::config::ServerConfig;
+use crate::match_engine::session::{
+    OutboundDelivery, TableSession, generate_room_code, validate_and_normalize_rules,
+};
+use crate::match_engine::{
+    ConnectionId, MatchManagerConfig, MatchRngProvider, OsCsprngProvider, PlayerIdentity,
+    SeatSender, current_unix_time_ms,
+};
+
+/// Upper bound on sequential AI steps within a single driver invocation to guarantee termination.
+const MAX_AI_DRIVER_STEPS: usize = 512;
+
+/// Upper bound on actions taken by a single turn-timeout fallback before yielding control.
+const MAX_TIMEOUT_FALLBACK_STEPS: usize = 32;
+
+/// Authoritative coordinator managing active tables, CSPRNG dealing, zero-leakage fan-out,
+/// disconnect grace timers, temporary AI takeover, and seat reclaim.
+#[derive(Clone)]
+pub struct MatchManager {
+    inner: Arc<MatchManagerInner>,
+}
+
+struct MatchManagerInner {
+    config: MatchManagerConfig,
+    rng_provider: Arc<dyn MatchRngProvider>,
+    next_conn_id: AtomicU64,
+    registry: Mutex<RegistryState>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    tables: HashMap<TableId, Arc<Mutex<TableSession>>>,
+    account_tables: HashMap<AccountId, TableId>,
+}
+
+impl MatchManager {
+    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`].
+    pub fn new(config: MatchManagerConfig) -> Self {
+        Self::with_rng_provider(config, Arc::new(OsCsprngProvider))
+    }
+
+    /// Creates a production [`MatchManager`] configured from [`ServerConfig`] and backed by
+    /// [`OsCsprngProvider`].
+    pub fn from_server_config(config: &ServerConfig) -> Self {
+        Self::new(MatchManagerConfig::from_server_config(config))
+    }
+
+    /// Creates a [`MatchManager`] with an explicit [`MatchRngProvider`] seam.
+    ///
+    /// Production code MUST use [`Self::new`] / [`Self::from_server_config`] (`OsCsprngProvider`).
+    /// This constructor exists so unit and integration tests can inject
+    /// [`crate::match_engine::SeededRngProvider`] for reproducible deals.
+    pub fn with_rng_provider(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(MatchManagerInner {
+                config,
+                rng_provider,
+                next_conn_id: AtomicU64::new(1),
+                registry: Mutex::new(RegistryState::default()),
+            }),
+        }
+    }
+
+    /// Returns the immutable runtime configuration of this manager.
+    pub fn config(&self) -> &MatchManagerConfig {
+        &self.inner.config
+    }
+
+    /// Allocates a globally unique [`ConnectionId`] for a newly accepted WebSocket session.
+    pub fn allocate_connection_id(&self) -> ConnectionId {
+        ConnectionId(self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns the current number of active tables tracked in memory.
+    pub fn table_count(&self) -> usize {
+        self.lock_registry().tables.len()
+    }
+
+    /// Returns a current [`TableSnapshot`] for `table_id`, if present.
+    pub fn table_snapshot(&self, table_id: &TableId) -> Option<TableSnapshot> {
+        let session = self.get_table(table_id)?;
+        let guard = lock_session(&session);
+        Some(guard.snapshot())
+    }
+
+    /// Handles `ClientMessage::CreateTable`, seating the host at [`Seat::South`].
+    pub fn create_table(
+        &self,
+        player: PlayerIdentity,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: CreateTable,
+        request_id: Option<RequestId>,
+    ) {
+        let name = req.name.trim().to_owned();
+        if name.is_empty() {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::MalformedMessage)
+                .with_detail("reason", "table name must not be empty");
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        }
+
+        let rules = match validate_and_normalize_rules(
+            req.rules,
+            &self.inner.config.supported_variants,
+            self.inner.config.default_turn_timeout,
+        ) {
+            Ok(rules) => rules,
+            Err(err) => {
+                let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                return;
+            }
+        };
+
+        let password = req.password.filter(|pw| !pw.is_empty());
+        let room_code = (req.kind == TableKind::FriendTable).then(generate_room_code);
+        let table_id = TableId::new(Uuid::new_v4().to_string())
+            .expect("UUID v4 string is always a valid TableId");
+
+        let reply = {
+            let mut reg = self.lock_registry();
+            if self.is_account_in_active_table(&mut reg, &player.account_id) {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::AlreadyInTable);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            }
+
+            let account_id = player.account_id.clone();
+            let (session, joined) = TableSession::new(
+                table_id.clone(),
+                room_code,
+                name,
+                req.kind,
+                password,
+                rules,
+                player,
+                conn_id,
+                sender.clone(),
+            );
+
+            reg.tables
+                .insert(table_id.clone(), Arc::new(Mutex::new(session)));
+            reg.account_tables.insert(account_id, table_id);
+            ServerEnvelope::reply(request_id, joined)
+        };
+
+        let _ = sender.send(reply);
+    }
+
+    /// Handles `ClientMessage::JoinTable`, seating the player in the first empty seat and
+    /// broadcasting `TableUpdated` to existing seats.
+    pub fn join_table(
+        &self,
+        player: PlayerIdentity,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: JoinTable,
+        request_id: Option<RequestId>,
+    ) {
+        let deliveries = {
+            let mut reg = self.lock_registry();
+            if self.is_account_in_active_table(&mut reg, &player.account_id) {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::AlreadyInTable);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            }
+
+            let Some(table) = reg.tables.get(&req.table_id).cloned() else {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            };
+
+            let account_id = player.account_id.clone();
+            let mut session = lock_session(&table);
+            match session.join(
+                player,
+                req.password.as_deref(),
+                conn_id,
+                sender.clone(),
+                request_id,
+            ) {
+                Ok(deliveries) => {
+                    reg.account_tables.insert(account_id, req.table_id);
+                    deliveries
+                }
+                Err(err) => {
+                    drop(session);
+                    drop(reg);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            }
+        };
+
+        dispatch_all(deliveries);
+    }
+
+    /// Handles `ClientMessage::LeaveTable`.
+    pub fn leave_table(
+        &self,
+        account_id: &AccountId,
+        sender: SeatSender,
+        req: LeaveTable,
+        request_id: Option<RequestId>,
+    ) {
+        let (deliveries, start_ai_driver) = {
+            let mut reg = self.lock_registry();
+            let Some(table) = reg.tables.get(&req.table_id).cloned() else {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            };
+
+            let mut session = lock_session(&table);
+            let outcome = match session.leave(account_id, Some(sender.clone()), request_id) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    drop(session);
+                    drop(reg);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            };
+
+            if reg.account_tables.get(account_id) == Some(&req.table_id) {
+                reg.account_tables.remove(account_id);
+            }
+
+            let should_spawn_ai = if outcome.remove_table {
+                drop(session);
+                reg.tables.remove(&req.table_id);
+                false
+            } else if outcome.start_ai_driver && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+
+            (outcome.deliveries, should_spawn_ai)
+        };
+
+        dispatch_all(deliveries);
+        if start_ai_driver {
+            self.spawn_ai_driver(req.table_id);
+        }
+    }
+
+    /// Handles `ClientMessage::StartTableMatch` (host-only), dealing with server-side CSPRNG
+    /// (or injected test RNG) and fanning out strictly viewer-scoped snapshots/events.
+    pub fn start_table_match(
+        &self,
+        account_id: &AccountId,
+        sender: SeatSender,
+        req: StartTableMatch,
+        request_id: Option<RequestId>,
+    ) {
+        let Some(table) = self.get_table(&req.table_id) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let mut rng = self.inner.rng_provider.next_rng();
+        let now_ms = current_unix_time_ms();
+
+        let (deliveries, schedule_turn, spawn_ai) = {
+            let mut session = lock_session(&table);
+            let turn_timeout = self
+                .inner
+                .config
+                .effective_turn_timeout(session.rules.turn_timeout_secs);
+            let outcome =
+                match session.start_match(account_id, &mut rng, turn_timeout, now_ms, request_id) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        drop(session);
+                        let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                        return;
+                    }
+                };
+
+            let spawn_ai = if outcome.start_ai_driver && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+
+            (outcome.deliveries, outcome.schedule_turn_timeout, spawn_ai)
+        };
+
+        dispatch_all(deliveries);
+
+        if let Some((turn_seq, timeout)) = schedule_turn {
+            self.arm_turn_timeout(req.table_id.clone(), turn_seq, timeout);
+        }
+        if spawn_ai {
+            self.spawn_ai_driver(req.table_id);
+        }
+    }
+
+    /// Handles `ClientMessage::SubmitAction`, validating turn order, `turn_seq`, variant rules,
+    /// and fanning out per-seat redacted events and zero-leakage `PlayerView`s.
+    pub fn submit_action(
+        &self,
+        account_id: &AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: SubmitAction,
+        request_id: Option<RequestId>,
+    ) {
+        let Some(table) = self.get_table(&req.table_id) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let now_ms = current_unix_time_ms();
+        let (deliveries, schedule_turn, spawn_ai) = {
+            let mut session = lock_session(&table);
+            let turn_timeout = self
+                .inner
+                .config
+                .effective_turn_timeout(session.rules.turn_timeout_secs);
+
+            let outcome = match session.submit_action(
+                account_id,
+                conn_id,
+                req.turn_seq,
+                req.action,
+                turn_timeout,
+                now_ms,
+                request_id,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    drop(session);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            };
+
+            let spawn_ai = if outcome.start_ai_driver && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+
+            (outcome.deliveries, outcome.schedule_turn_timeout, spawn_ai)
+        };
+
+        dispatch_all(deliveries);
+
+        if let Some((turn_seq, timeout)) = schedule_turn {
+            self.arm_turn_timeout(req.table_id.clone(), turn_seq, timeout);
+        }
+        if spawn_ai {
+            self.spawn_ai_driver(req.table_id);
+        }
+    }
+
+    /// Handles `ClientMessage::ReconnectTable`, validating `(table_id, account_id, reconnect_token)`,
+    /// cancelling any pending grace timer, reclaiming control from `DisconnectedGrace` or
+    /// `AiTakeover`, broadcasting `Reclaimed` + `TableUpdated`, and sending `Reconnected`.
+    pub fn reconnect_table(
+        &self,
+        account_id: &AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: ReconnectTable,
+        request_id: Option<RequestId>,
+    ) {
+        let Some(table) = self.get_table(&req.table_id) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let now_ms = current_unix_time_ms();
+        let outcome = {
+            let mut session = lock_session(&table);
+            let turn_timeout = self
+                .inner
+                .config
+                .effective_turn_timeout(session.rules.turn_timeout_secs);
+
+            match session.reconnect(
+                account_id,
+                &req.reconnect_token,
+                conn_id,
+                sender.clone(),
+                turn_timeout,
+                now_ms,
+                request_id,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    drop(session);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            }
+        };
+
+        dispatch_all(outcome.deliveries);
+
+        if let Some((turn_seq, timeout)) = outcome.schedule_turn_timeout {
+            self.arm_turn_timeout(req.table_id, turn_seq, timeout);
+        }
+    }
+
+    /// Notifies [`MatchManager`] that a WebSocket connection (`conn_id`) for `account_id` closed
+    /// or dropped.
+    ///
+    /// Safe to invoke on socket drop even if the player has already reconnected on a newer
+    /// [`ConnectionId`]: mismatched `conn_id`s are ignored without disturbing the new socket.
+    pub fn on_player_disconnected(&self, account_id: &AccountId, conn_id: ConnectionId) {
+        let disconnect_grace = self.inner.config.disconnect_grace;
+        let now_ms = current_unix_time_ms();
+
+        let (table_id, deliveries, schedule_grace) = {
+            let mut reg = self.lock_registry();
+            let Some(table_id) = reg.account_tables.get(account_id).cloned() else {
+                return;
+            };
+            let Some(table) = reg.tables.get(&table_id).cloned() else {
+                reg.account_tables.remove(account_id);
+                return;
+            };
+
+            let mut session = lock_session(&table);
+            let Some(outcome) =
+                session.on_player_disconnected(account_id, conn_id, disconnect_grace, now_ms)
+            else {
+                return;
+            };
+
+            if outcome.removed_from_waiting && reg.account_tables.get(account_id) == Some(&table_id)
+            {
+                reg.account_tables.remove(account_id);
+            }
+            if outcome.remove_table {
+                drop(session);
+                reg.tables.remove(&table_id);
+            }
+
+            (table_id, outcome.deliveries, outcome.schedule_grace)
+        };
+
+        dispatch_all(deliveries);
+
+        if let Some((seat, generation)) = schedule_grace {
+            self.arm_grace_timer(table_id, seat, generation, disconnect_grace);
+        }
+    }
+
+    fn arm_grace_timer(
+        &self,
+        table_id: TableId,
+        seat: Seat,
+        generation: u64,
+        grace_duration: Duration,
+    ) {
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+
+        let manager = self.clone();
+        let tid = table_id.clone();
+        let join_handle = handle.spawn(async move {
+            tokio::time::sleep(grace_duration).await;
+            manager.handle_grace_expired(tid, seat, generation);
+        });
+
+        if let Some(table) = self.get_table(&table_id) {
+            let mut session = lock_session(&table);
+            if session.is_in_grace_generation(seat, generation) && !session.is_finished() {
+                session.set_grace_timer(seat, Some(join_handle.abort_handle()));
+            } else {
+                join_handle.abort();
+            }
+        } else {
+            join_handle.abort();
+        }
+    }
+
+    fn handle_grace_expired(&self, table_id: TableId, seat: Seat, generation: u64) {
+        let Some(table) = self.get_table(&table_id) else {
+            return;
+        };
+
+        let (deliveries, spawn_ai) = {
+            let mut session = lock_session(&table);
+            let Some((deliveries, is_active_turn)) = session.on_grace_expired(seat, generation)
+            else {
+                return;
+            };
+
+            let spawn_ai = if is_active_turn && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+
+            (deliveries, spawn_ai)
+        };
+
+        debug!(
+            table_id = %table_id,
+            seat = %seat,
+            spawn_ai,
+            "disconnect grace window expired; transitioned seat to temporary AI takeover"
+        );
+
+        dispatch_all(deliveries);
+        if spawn_ai {
+            self.spawn_ai_driver(table_id);
+        }
+    }
+
+    fn arm_turn_timeout(&self, table_id: TableId, expected_turn_seq: u64, timeout: Duration) {
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+
+        let manager = self.clone();
+        let tid = table_id.clone();
+        let join_handle = handle.spawn(async move {
+            tokio::time::sleep(timeout).await;
+            manager.handle_turn_timeout(tid, expected_turn_seq);
+        });
+
+        if let Some(table) = self.get_table(&table_id) {
+            let mut session = lock_session(&table);
+            if session.turn_seq == expected_turn_seq && !session.is_finished() {
+                session.set_turn_timer(Some(join_handle.abort_handle()));
+            } else {
+                join_handle.abort();
+            }
+        } else {
+            join_handle.abort();
+        }
+    }
+
+    fn handle_turn_timeout(&self, table_id: TableId, expected_turn_seq: u64) {
+        let Some(table) = self.get_table(&table_id) else {
+            return;
+        };
+
+        let mut rng = self.inner.rng_provider.next_rng();
+        let now_ms = current_unix_time_ms();
+
+        let (deliveries, schedule_turn, spawn_ai) = {
+            let mut session = lock_session(&table);
+            if !session.in_progress
+                || session.is_finished()
+                || session.turn_seq != expected_turn_seq
+            {
+                return;
+            }
+            let Some(timed_out_seat) = session.game.as_ref().map(|g| g.current_turn()) else {
+                return;
+            };
+            if session.seats[timed_out_seat.index()].is_ai_controlled() {
+                return;
+            }
+
+            let turn_timeout = self
+                .inner
+                .config
+                .effective_turn_timeout(session.rules.turn_timeout_secs);
+
+            let mut all_deliveries = Vec::new();
+            let mut last_schedule = None;
+            let mut should_spawn_ai = false;
+
+            for _ in 0..MAX_TIMEOUT_FALLBACK_STEPS {
+                let current_seat = match session.game.as_ref() {
+                    Some(g) if !g.is_finished() => g.current_turn(),
+                    _ => break,
+                };
+                if current_seat != timed_out_seat {
+                    break;
+                }
+
+                match session.step_ai_turn(&mut rng, turn_timeout, now_ms, true) {
+                    Ok(Some(outcome)) => {
+                        all_deliveries.extend(outcome.deliveries);
+                        last_schedule = outcome.schedule_turn_timeout;
+                        should_spawn_ai = outcome.start_ai_driver;
+                        if outcome.round_finished {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!(
+                            table_id = %table_id,
+                            seat = %timed_out_seat,
+                            error = %err,
+                            "turn-timeout fallback AI could not find a legal move"
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let spawn_ai = if should_spawn_ai && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+
+            (all_deliveries, last_schedule, spawn_ai)
+        };
+
+        if !deliveries.is_empty() {
+            debug!(
+                table_id = %table_id,
+                expected_turn_seq,
+                "executed automatic AI fallback move on human turn timeout"
+            );
+            dispatch_all(deliveries);
+        }
+
+        if let Some((turn_seq, timeout)) = schedule_turn {
+            self.arm_turn_timeout(table_id.clone(), turn_seq, timeout);
+        }
+        if spawn_ai {
+            self.spawn_ai_driver(table_id);
+        }
+    }
+
+    fn spawn_ai_driver(&self, table_id: TableId) {
+        let Ok(handle) = Handle::try_current() else {
+            if let Some(table) = self.get_table(&table_id) {
+                lock_session(&table).ai_driver_active = false;
+            }
+            return;
+        };
+
+        let manager = self.clone();
+        handle.spawn(async move {
+            manager.drive_ai_turns(table_id).await;
+        });
+    }
+
+    async fn drive_ai_turns(&self, table_id: TableId) {
+        let step_delay = self.inner.config.ai_step_delay;
+
+        for _ in 0..MAX_AI_DRIVER_STEPS {
+            if !step_delay.is_zero() {
+                tokio::time::sleep(step_delay).await;
+            }
+
+            let Some(table) = self.get_table(&table_id) else {
+                return;
+            };
+
+            let mut rng = self.inner.rng_provider.next_rng();
+            let now_ms = current_unix_time_ms();
+
+            let (deliveries, schedule_turn, keep_going) = {
+                let mut session = lock_session(&table);
+                let turn_timeout = self
+                    .inner
+                    .config
+                    .effective_turn_timeout(session.rules.turn_timeout_secs);
+
+                match session.step_ai_turn(&mut rng, turn_timeout, now_ms, false) {
+                    Ok(Some(outcome)) => {
+                        let keep_going = !outcome.round_finished && outcome.start_ai_driver;
+                        if !keep_going {
+                            session.ai_driver_active = false;
+                        }
+                        (
+                            outcome.deliveries,
+                            outcome.schedule_turn_timeout,
+                            keep_going,
+                        )
+                    }
+                    Ok(None) => {
+                        session.ai_driver_active = false;
+                        (Vec::new(), None, false)
+                    }
+                    Err(err) => {
+                        warn!(
+                            table_id = %table_id,
+                            error = %err,
+                            "AI driver stopped after failing to choose a legal action"
+                        );
+                        session.ai_driver_active = false;
+                        (Vec::new(), None, false)
+                    }
+                }
+            };
+
+            dispatch_all(deliveries);
+
+            if let Some((turn_seq, timeout)) = schedule_turn {
+                self.arm_turn_timeout(table_id.clone(), turn_seq, timeout);
+            }
+
+            if !keep_going {
+                return;
+            }
+        }
+
+        if let Some(table) = self.get_table(&table_id) {
+            lock_session(&table).ai_driver_active = false;
+        }
+    }
+
+    fn get_table(&self, table_id: &TableId) -> Option<Arc<Mutex<TableSession>>> {
+        self.lock_registry().tables.get(table_id).cloned()
+    }
+
+    fn lock_registry(&self) -> std::sync::MutexGuard<'_, RegistryState> {
+        self.inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Checks whether `account_id` is still seated in an unfinished table, pruning stale mappings
+    /// for removed or finished tables automatically.
+    fn is_account_in_active_table(&self, reg: &mut RegistryState, account_id: &AccountId) -> bool {
+        let Some(existing_id) = reg.account_tables.get(account_id).cloned() else {
+            return false;
+        };
+        let Some(existing_table) = reg.tables.get(&existing_id).cloned() else {
+            reg.account_tables.remove(account_id);
+            return false;
+        };
+        let is_finished = lock_session(&existing_table).is_finished();
+        if is_finished {
+            reg.account_tables.remove(account_id);
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn lock_session(session: &Arc<Mutex<TableSession>>) -> std::sync::MutexGuard<'_, TableSession> {
+    session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn dispatch_all(deliveries: Vec<OutboundDelivery>) {
+    for delivery in deliveries {
+        delivery.send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use libreokey_101::{FoldingMode, Okey101Config};
+    use libreokey_classic::{ClassicAction, ClassicConfig};
+    use libreokey_core::{Seat, TileId};
+    use libreokey_protocol::{GameActionPayload, ServerMessage, TableKind, TableRuleConfig};
+    use libreokey_view::{ClassicPlayerEvent, PlayerEvent, PlayerView};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::match_engine::SeededRngProvider;
+
+    fn test_player(idx: usize) -> PlayerIdentity {
+        PlayerIdentity {
+            account_id: AccountId::new(format!("acc-player-{idx}")).unwrap(),
+            username: format!("Player{idx}"),
+        }
+    }
+
+    fn fast_test_config() -> MatchManagerConfig {
+        MatchManagerConfig {
+            disconnect_grace: Duration::from_millis(60),
+            turn_timeout_override: None,
+            ai_step_delay: Duration::ZERO,
+            ..MatchManagerConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn os_csprng_deals_unique_valid_racks_without_leaking_opponent_tiles() {
+        let manager = MatchManager::new(fast_test_config());
+
+        let mut rxs = Vec::new();
+        let mut txs = Vec::new();
+        let mut conn_ids = Vec::new();
+        let mut players = Vec::new();
+
+        for i in 0..4 {
+            let (tx, rx) = mpsc::unbounded_channel();
+            txs.push(tx);
+            rxs.push(rx);
+            conn_ids.push(manager.allocate_connection_id());
+            players.push(test_player(i));
+        }
+
+        manager.create_table(
+            players[0].clone(),
+            conn_ids[0],
+            txs[0].clone(),
+            CreateTable {
+                name: "CSPRNG Classic".to_owned(),
+                kind: TableKind::PublicCasual,
+                password: None,
+                rules: TableRuleConfig::classic(ClassicConfig::solo()),
+            },
+            Some(RequestId(1)),
+        );
+
+        let table_id = match rxs[0].recv().await.unwrap().message {
+            ServerMessage::TableJoined(joined) => joined.table.table_id,
+            other => panic!("expected TableJoined, got {other:?}"),
+        };
+
+        for i in 1..4 {
+            manager.join_table(
+                players[i].clone(),
+                conn_ids[i],
+                txs[i].clone(),
+                JoinTable {
+                    table_id: table_id.clone(),
+                    password: None,
+                },
+                Some(RequestId((i + 1) as u64)),
+            );
+            let joined = rxs[i].recv().await.unwrap();
+            assert!(matches!(joined.message, ServerMessage::TableJoined(_)));
+        }
+        // Drain lobby TableUpdated notifications from earlier seats.
+        for rx in &mut rxs {
+            while rx.try_recv().is_ok() {}
+        }
+
+        manager.start_table_match(
+            &players[0].account_id,
+            txs[0].clone(),
+            StartTableMatch {
+                table_id: table_id.clone(),
+            },
+            Some(RequestId(10)),
+        );
+
+        let mut all_rack_ids: Vec<HashSet<TileId>> = Vec::new();
+        let mut sync_jsons: Vec<String> = Vec::new();
+        let mut starting_seat = None;
+
+        for (i, rx) in rxs.iter_mut().enumerate() {
+            let updated = rx.recv().await.unwrap();
+            assert!(matches!(updated.message, ServerMessage::TableUpdated(_)));
+            let events_msg = rx.recv().await.unwrap();
+            assert!(matches!(
+                events_msg.message,
+                ServerMessage::MatchEventsBroadcast(_)
+            ));
+            let sync_env = rx.recv().await.unwrap();
+            sync_jsons.push(sync_env.to_json().unwrap());
+            match sync_env.message {
+                ServerMessage::MatchStateSync(sync) => {
+                    assert_eq!(sync.turn_seq, 1);
+                    let view = sync.view;
+                    assert_eq!(view.viewer(), Seat::ALL[i]);
+                    starting_seat = Some(view.starting_seat());
+                    let expected_len = if view.viewer() == view.starting_seat() {
+                        15
+                    } else {
+                        14
+                    };
+                    assert_eq!(view.my_rack().tile_count(), expected_len);
+                    let ids: HashSet<TileId> = view.my_rack().tiles().map(|t| t.id()).collect();
+                    all_rack_ids.push(ids);
+                }
+                other => panic!("expected MatchStateSync, got {other:?}"),
+            }
+        }
+
+        // Verify all 4 racks are pairwise disjoint (57 unique dealt tiles).
+        let mut union = HashSet::new();
+        for ids in &all_rack_ids {
+            for &id in ids {
+                assert!(union.insert(id), "duplicate tile id {id:?} across racks");
+            }
+        }
+        assert_eq!(union.len(), 57);
+
+        fn collect_tile_ids_in_json(value: &serde_json::Value, out: &mut HashSet<u8>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(id_val) = map.get("id").and_then(|v| v.as_u64())
+                        && let Ok(id_u8) = u8::try_from(id_val)
+                    {
+                        out.insert(id_u8);
+                    }
+                    for v in map.values() {
+                        collect_tile_ids_in_json(v, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        collect_tile_ids_in_json(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Verify no seat's serialized MatchStateSync contains any opponent's tile ID.
+        for (viewer_idx, json) in sync_jsons.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+            let mut present_ids = HashSet::new();
+            collect_tile_ids_in_json(&parsed, &mut present_ids);
+
+            for (other_idx, other_ids) in all_rack_ids.iter().enumerate() {
+                if viewer_idx == other_idx {
+                    continue;
+                }
+                for tile_id in other_ids {
+                    assert!(
+                        !present_ids.contains(&tile_id.0),
+                        "seat {viewer_idx} sync frame leaked opponent {other_idx} tile {tile_id:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify stock draw event redacts `tile: None` for non-drawing seats.
+        let starter_idx = starting_seat.unwrap().index();
+        let discard_tile = *all_rack_ids[starter_idx].iter().next().unwrap();
+        manager.submit_action(
+            &players[starter_idx].account_id,
+            conn_ids[starter_idx],
+            txs[starter_idx].clone(),
+            SubmitAction {
+                table_id: table_id.clone(),
+                turn_seq: 1,
+                action: GameActionPayload::from(ClassicAction::Discard(discard_tile)),
+            },
+            Some(RequestId(20)),
+        );
+        for rx in &mut rxs {
+            let _ = rx.recv().await.unwrap(); // MatchEventsBroadcast
+            let _ = rx.recv().await.unwrap(); // MatchStateSync
+        }
+
+        let next_idx = Seat::ALL[starter_idx].next().index();
+        manager.submit_action(
+            &players[next_idx].account_id,
+            conn_ids[next_idx],
+            txs[next_idx].clone(),
+            SubmitAction {
+                table_id: table_id.clone(),
+                turn_seq: 2,
+                action: GameActionPayload::from(ClassicAction::DrawFromStock),
+            },
+            Some(RequestId(21)),
+        );
+
+        for (i, rx) in rxs.iter_mut().enumerate() {
+            let ev_env = rx.recv().await.unwrap();
+            match ev_env.message {
+                ServerMessage::MatchEventsBroadcast(b) => {
+                    assert_eq!(b.turn_seq, 3);
+                    match &b.events[0] {
+                        PlayerEvent::Classic(ClassicPlayerEvent::TileDrawnFromStock {
+                            seat,
+                            tile,
+                            ..
+                        }) => {
+                            assert_eq!(*seat, Seat::ALL[next_idx]);
+                            if i == next_idx {
+                                assert!(tile.is_some(), "drawing seat must observe drawn tile");
+                            } else {
+                                assert!(tile.is_none(), "non-drawing seat must receive tile: None");
+                            }
+                        }
+                        other => panic!("expected TileDrawnFromStock, got {other:?}"),
+                    }
+                }
+                other => panic!("expected MatchEventsBroadcast, got {other:?}"),
+            }
+            let _ = rx.recv().await.unwrap(); // MatchStateSync
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_executes_legal_ai_fallback_so_table_never_stalls() {
+        let mut cfg = fast_test_config();
+        cfg.turn_timeout_override = Some(Duration::from_millis(60));
+        let manager = MatchManager::with_rng_provider(cfg, Arc::new(SeededRngProvider::new(101)));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = manager.allocate_connection_id();
+        let host = test_player(0);
+
+        manager.create_table(
+            host.clone(),
+            conn,
+            tx.clone(),
+            CreateTable {
+                name: "101 Timeout Table".to_owned(),
+                kind: TableKind::PublicCasual,
+                password: None,
+                rules: TableRuleConfig::okey101(Okey101Config::solo(FoldingMode::NonFolding)),
+            },
+            Some(RequestId(1)),
+        );
+        let table_id = match rx.recv().await.unwrap().message {
+            ServerMessage::TableJoined(j) => j.table.table_id,
+            other => panic!("expected TableJoined, got {other:?}"),
+        };
+
+        manager.start_table_match(
+            &host.account_id,
+            tx.clone(),
+            StartTableMatch {
+                table_id: table_id.clone(),
+            },
+            Some(RequestId(2)),
+        );
+
+        // Wait until the game progresses past multiple turns solely through timeout fallback + AI.
+        let mut observed_max_turn_seq = 0_u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && observed_max_turn_seq < 5 {
+            if let Ok(Some(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                && let ServerMessage::MatchStateSync(sync) = env.message
+            {
+                assert!(matches!(sync.view, PlayerView::Okey101(_)));
+                observed_max_turn_seq = observed_max_turn_seq.max(sync.turn_seq);
+            }
+        }
+
+        assert!(
+            observed_max_turn_seq >= 5,
+            "expected turn-timeout fallback + AI bots to advance turn_seq >= 5, observed {observed_max_turn_seq}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_connection_drop_never_disconnects_newer_reconnected_socket() {
+        let manager = MatchManager::with_rng_provider(
+            fast_test_config(),
+            Arc::new(SeededRngProvider::new(77)),
+        );
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let conn1 = manager.allocate_connection_id();
+        let host = test_player(0);
+
+        manager.create_table(
+            host.clone(),
+            conn1,
+            tx1.clone(),
+            CreateTable {
+                name: "Race Safe".to_owned(),
+                kind: TableKind::PublicCasual,
+                password: None,
+                rules: TableRuleConfig::classic(ClassicConfig::solo()),
+            },
+            Some(RequestId(1)),
+        );
+        let joined = match rx1.recv().await.unwrap().message {
+            ServerMessage::TableJoined(j) => *j,
+            other => panic!("expected TableJoined, got {other:?}"),
+        };
+
+        manager.start_table_match(
+            &host.account_id,
+            tx1.clone(),
+            StartTableMatch {
+                table_id: joined.table.table_id.clone(),
+            },
+            Some(RequestId(2)),
+        );
+
+        // Reconnect on a NEW socket BEFORE the old socket triggers on_player_disconnected.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let conn2 = manager.allocate_connection_id();
+        manager.reconnect_table(
+            &host.account_id,
+            conn2,
+            tx2.clone(),
+            ReconnectTable {
+                table_id: joined.table.table_id.clone(),
+                reconnect_token: joined.reconnect_token.clone(),
+            },
+            Some(RequestId(3)),
+        );
+        match rx2.recv().await.unwrap().message {
+            ServerMessage::Reconnected(rec) => assert_eq!(rec.your_seat, Seat::South),
+            other => panic!("expected Reconnected, got {other:?}"),
+        }
+
+        // Now simulate the OLD socket finishing TCP teardown.
+        manager.on_player_disconnected(&host.account_id, conn1);
+
+        let snap = manager.table_snapshot(&joined.table.table_id).unwrap();
+        match &snap.seats[0].occupant {
+            libreokey_protocol::SeatOccupant::Human { connected, .. } => {
+                assert!(
+                    *connected,
+                    "stale conn1 disconnect must NOT disconnect active conn2"
+                );
+            }
+            other => panic!("expected Human connected seat, got {other:?}"),
+        }
+    }
+}
