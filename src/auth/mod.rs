@@ -35,7 +35,7 @@ pub use rate_limit::{
     BRUTE_FORCE_WINDOW, BucketPolicy, DEFAULT_LOGIN_RATE_LIMIT, DEFAULT_RECOVER_RATE_LIMIT,
     IpRateLimiter, REGISTER_WINDOW, RateLimitBucket, RateLimitConfig, RateLimitExceeded,
 };
-pub use service::{AuthResult, AuthService};
+pub use service::{AuthResult, AuthService, BearerAuthError};
 pub use store::{
     AccountRecord, AuthStore, AuthStoreError, BoxFuture, InMemoryAuthStore, NewAccount, NewSession,
     PostgresAuthStore, SessionRecord,

@@ -91,18 +91,23 @@ impl DisconnectGuard {
         }
     }
 
-    fn bind_account(&mut self, account_id: AccountId) {
+    fn bind_account(&mut self, account_id: AccountId, sender: SeatSender) {
         if let Some(prev) = self.account_id.replace(account_id.clone())
             && prev != account_id
         {
+            self.matches.unregister_live_connection(&prev, self.conn_id);
             self.matches.on_player_disconnected(&prev, self.conn_id);
         }
+        self.matches
+            .register_live_connection(account_id, self.conn_id, sender);
     }
 }
 
 impl Drop for DisconnectGuard {
     fn drop(&mut self) {
         if let Some(account_id) = self.account_id.take() {
+            self.matches
+                .unregister_live_connection(&account_id, self.conn_id);
             self.matches
                 .on_player_disconnected(&account_id, self.conn_id);
         }
@@ -286,7 +291,8 @@ async fn handle_text_frame(
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                     }
-                    disconnect_guard.bind_account(registered.account_id.clone());
+                    disconnect_guard
+                        .bind_account(registered.account_id.clone(), outbound_tx.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
@@ -303,7 +309,8 @@ async fn handle_text_frame(
                         state.achievements().touch_active_account(account_uuid);
                         authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
                     }
-                    disconnect_guard.bind_account(authenticated.account_id.clone());
+                    disconnect_guard
+                        .bind_account(authenticated.account_id.clone(), outbound_tx.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
@@ -319,7 +326,8 @@ async fn handle_text_frame(
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                     }
-                    disconnect_guard.bind_account(registered.account_id.clone());
+                    disconnect_guard
+                        .bind_account(registered.account_id.clone(), outbound_tx.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),
@@ -336,7 +344,8 @@ async fn handle_text_frame(
                         state.achievements().touch_active_account(account_uuid);
                         authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
                     }
-                    disconnect_guard.bind_account(authenticated.account_id.clone());
+                    disconnect_guard
+                        .bind_account(authenticated.account_id.clone(), outbound_tx.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
                 Err(payload) => ServerEnvelope::reply(request_id, *payload),

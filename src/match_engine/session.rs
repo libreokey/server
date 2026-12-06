@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use libreokey_101::{
     Okey101, Okey101Action, Okey101Config, Okey101Error, Okey101Event, Okey101State,
 };
@@ -37,6 +39,7 @@ use crate::auth::constant_time_eq;
 use crate::match_engine::{
     ConnectionId, MatchRng, PlayerIdentity, SeatSender, deadline_ms_after, parse_ai_difficulty,
 };
+use crate::ranked::{CompletedRankedSeat, RankedLadder};
 
 /// Number of CSPRNG bytes in a generated single-table reconnect token (256 bits).
 pub const RECONNECT_TOKEN_BYTES: usize = 32;
@@ -154,10 +157,53 @@ pub struct CompletedRoundData {
     pub table_kind: TableKind,
     /// Play mode (`Solo` or `Partnership`).
     pub play_mode: PlayMode,
+    /// Ranked ladder identifier when `table_kind == TableKind::Ranked`.
+    pub ranked_ladder: Option<RankedLadder>,
+    /// UTC timestamp when the match round started.
+    pub started_at: DateTime<Utc>,
     /// Variant-specific complete round events and authoritative round summary.
     pub round: CompletedRoundSnapshot,
     /// Eligible seated human participants (excludes permanent AI bots and `AiTakeover` seats).
     pub human_seats: Vec<CompletedRoundParticipant>,
+    /// All 4 seat owners for ranked OpenSkill & leaderboard persistence (includes `AiTakeover`).
+    pub ranked_seats: Vec<CompletedRankedSeat>,
+}
+
+/// Input seating descriptor for one seat of a newly popped ranked match.
+#[derive(Debug, Clone)]
+pub struct RankedSeatInit {
+    /// Authenticated player identity to seat at this position.
+    pub player: PlayerIdentity,
+    /// Live WebSocket connection if currently attached on `/ws`.
+    pub connection: Option<ActiveConnection>,
+}
+
+/// Per-seat assignment and CSPRNG reconnect token returned when a ranked match starts.
+#[derive(Debug, Clone)]
+pub struct RankedSeatAssignment {
+    /// Assigned seat (`South`, `East`, `North`, `West`).
+    pub seat: Seat,
+    /// Owning human account identifier.
+    pub account_id: AccountId,
+    /// Single-table CSPRNG reconnect token allowing `/ws` reclaim via `ReconnectTable`.
+    pub reconnect_token: ReconnectToken,
+}
+
+/// Outcome of creating and immediately starting a 4-player [`TableKind::Ranked`] session.
+#[derive(Debug)]
+pub struct RankedStartOutcome {
+    /// Exact seat assignments in `Seat::ALL` order (`[South, East, North, West]`).
+    pub assignments: [RankedSeatAssignment; 4],
+    /// Viewer-scoped outbound envelopes for all currently connected WebSocket seats.
+    pub deliveries: Vec<OutboundDelivery>,
+    /// If `Some((turn_seq, timeout))`, arm a human turn-timeout timer.
+    pub schedule_turn_timeout: Option<(u64, Duration)>,
+    /// Disconnect-grace timers `(seat, generation)` to arm for seats without a live `/ws` socket.
+    pub schedule_graces: Vec<(Seat, u64)>,
+    /// If `true`, start the background AI driver.
+    pub start_ai_driver: bool,
+    /// If `true`, the round concluded immediately.
+    pub round_finished: bool,
 }
 
 /// Authoritative seat occupancy stored inside a [`TableSession`].
@@ -477,8 +523,12 @@ pub struct TableSession {
     pub name: String,
     /// Casual, friend, or ranked table classification.
     pub kind: TableKind,
+    /// Ranked ladder associated with this table when `kind == TableKind::Ranked`.
+    pub ranked_ladder: Option<RankedLadder>,
     /// Normalized variant and gameplay rule configuration.
     pub rules: TableRuleConfig,
+    /// UTC timestamp when the active round started, if started.
+    pub started_at: Option<DateTime<Utc>>,
     /// Optional salted hash of the join password (plaintext is never stored).
     password_hash: Option<HashedTablePassword>,
     /// Whether the match has started.
@@ -539,12 +589,19 @@ impl TableSession {
             SeatSlot::Empty,
         ];
 
+        let ranked_ladder = if kind == TableKind::Ranked {
+            RankedLadder::from_variant_and_mode(rules.variant_id.as_str(), rules.play_mode)
+        } else {
+            None
+        };
         let session = Self {
             table_id,
             room_code,
             name,
             kind,
+            ranked_ladder,
             rules,
+            started_at: None,
             password_hash,
             in_progress: false,
             host_account_id,
@@ -565,6 +622,128 @@ impl TableSession {
             reconnect_token,
         };
         (session, joined)
+    }
+
+    /// Creates a [`TableKind::Ranked`] session with all 4 human players seated at exact positions
+    /// `[South, East, North, West]` (respecting `TeamA = [South, North]` and `TeamB = [East, West]`
+    /// for partnerships) and immediately deals and starts the authoritative CSPRNG round.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_ranked_and_start(
+        table_id: TableId,
+        ladder: RankedLadder,
+        rules: TableRuleConfig,
+        seated: [RankedSeatInit; 4],
+        rng: &mut MatchRng,
+        turn_timeout: Duration,
+        disconnect_grace: Duration,
+        now_ms: u64,
+    ) -> Result<(Self, RankedStartOutcome), Box<ProtocolErrorPayload>> {
+        let host_account_id = seated[0].player.account_id.clone();
+        let mut schedule_graces = Vec::new();
+        let mut assignments_vec = Vec::with_capacity(4);
+        let mut seat_slots_vec = Vec::with_capacity(4);
+
+        for (idx, init) in seated.into_iter().enumerate() {
+            let seat = Seat::from_index(idx).expect("exactly 4 seats");
+            let reconnect_token = generate_reconnect_token();
+            let account_id = init.player.account_id;
+            assignments_vec.push(RankedSeatAssignment {
+                seat,
+                account_id: account_id.clone(),
+                reconnect_token: reconnect_token.clone(),
+            });
+
+            let (connection, status, grace_generation) = match init.connection {
+                Some(conn) => (Some(conn), HumanConnectionState::Connected, 0),
+                None => {
+                    let grace_ends_ms = deadline_ms_after(now_ms, disconnect_grace);
+                    schedule_graces.push((seat, 1));
+                    (
+                        None,
+                        HumanConnectionState::DisconnectedGrace {
+                            grace_ends_ms,
+                            generation: 1,
+                        },
+                        1,
+                    )
+                }
+            };
+
+            seat_slots_vec.push(SeatSlot::Human {
+                account_id,
+                username: init.player.username,
+                rarest_badge: init.player.rarest_badge,
+                reconnect_token,
+                connection,
+                status,
+                grace_generation,
+                muted_seats: BTreeSet::new(),
+                last_quick_chat_at: None,
+            });
+        }
+
+        let seats: [SeatSlot; 4] = seat_slots_vec
+            .try_into()
+            .expect("ranked session always has 4 seats");
+        let assignments: [RankedSeatAssignment; 4] = assignments_vec
+            .try_into()
+            .expect("ranked session always has 4 assignments");
+
+        let starting_seat = Seat::ALL[rng.gen_range_u32(4) as usize];
+        let (game, raw_events) = start_round_for_rules(&rules, starting_seat, rng)?;
+
+        let mut session = Self {
+            table_id,
+            room_code: None,
+            name: format!("Ranked {}", ladder.display_name_tr()),
+            kind: TableKind::Ranked,
+            ranked_ladder: Some(ladder),
+            rules,
+            started_at: Some(Utc::now()),
+            password_hash: None,
+            in_progress: true,
+            host_account_id,
+            seats,
+            game: Some(game),
+            round_events: Some(raw_events.clone()),
+            round_achievements_evaluated: false,
+            turn_seq: 1,
+            active_turn_deadline_ms: None,
+            ai_driver_active: false,
+            turn_timer_abort: None,
+            grace_timer_aborts: [None, None, None, None],
+        };
+
+        let (schedule_turn_timeout, start_ai_driver, round_finished) =
+            session.refresh_turn_deadline(turn_timeout, now_ms);
+
+        let snapshot = session.snapshot();
+        let mut deliveries = Vec::with_capacity(16);
+        for seat in Seat::ALL {
+            if let Some(sender) = session.seats[seat.index()].active_sender().cloned() {
+                deliveries.push(OutboundDelivery {
+                    sender,
+                    envelope: ServerEnvelope::new(TableJoined {
+                        table: snapshot.clone(),
+                        your_seat: seat,
+                        reconnect_token: assignments[seat.index()].reconnect_token.clone(),
+                    }),
+                });
+            }
+        }
+        session.push_match_fanout(&raw_events, None, &mut deliveries);
+
+        Ok((
+            session,
+            RankedStartOutcome {
+                assignments,
+                deliveries,
+                schedule_turn_timeout,
+                schedule_graces,
+                start_ai_driver,
+                round_finished,
+            },
+        ))
     }
 
     /// Builds a wire-safe [`TableSnapshot`] for broadcast or direct replies.
@@ -675,20 +854,41 @@ impl TableSession {
         };
 
         let mut human_seats = Vec::new();
+        let mut ranked_seats = Vec::with_capacity(4);
         for seat in Seat::ALL {
-            if let SeatSlot::Human {
-                account_id, status, ..
-            } = &self.seats[seat.index()]
-            {
-                // Do not award server-verified achievements to seats controlled by AI takeover.
-                if matches!(status, HumanConnectionState::AiTakeover { .. }) {
-                    continue;
+            match &self.seats[seat.index()] {
+                SeatSlot::Human {
+                    account_id,
+                    username,
+                    status,
+                    ..
+                } => {
+                    // Ranked ratings always include human owners even if AI temporarily took over.
+                    ranked_seats.push(CompletedRankedSeat {
+                        seat,
+                        account_id: Some(account_id.clone()),
+                        username: Some(username.clone()),
+                        is_permanent_ai: false,
+                    });
+                    // Do not award server-verified achievements to seats controlled by AI takeover.
+                    if matches!(status, HumanConnectionState::AiTakeover { .. }) {
+                        continue;
+                    }
+                    human_seats.push(CompletedRoundParticipant {
+                        seat,
+                        account_id: account_id.clone(),
+                        sender: self.seats[seat.index()].active_sender().cloned(),
+                    });
                 }
-                human_seats.push(CompletedRoundParticipant {
-                    seat,
-                    account_id: account_id.clone(),
-                    sender: self.seats[seat.index()].active_sender().cloned(),
-                });
+                SeatSlot::AiBot { .. } => {
+                    ranked_seats.push(CompletedRankedSeat {
+                        seat,
+                        account_id: None,
+                        username: None,
+                        is_permanent_ai: true,
+                    });
+                }
+                SeatSlot::Empty => {}
             }
         }
 
@@ -698,8 +898,11 @@ impl TableSession {
             table_id: self.table_id.clone(),
             table_kind: self.kind,
             play_mode: self.rules.play_mode,
+            ranked_ladder: self.ranked_ladder,
+            started_at: self.started_at.unwrap_or_else(Utc::now),
             round,
             human_seats,
+            ranked_seats,
         })
     }
 
@@ -1130,6 +1333,7 @@ impl TableSession {
         let (game, raw_events) = start_round_for_rules(&self.rules, starting_seat, rng)?;
 
         self.in_progress = true;
+        self.started_at = Some(Utc::now());
         self.turn_seq = 1;
         self.game = Some(game);
         self.round_events = Some(raw_events.clone());
