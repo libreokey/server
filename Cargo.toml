@@ -23,6 +23,7 @@ all = "warn"
 
 [dependencies]
 libreokey-101 = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-achievements = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-ai = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-classic = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-core = { git = "https://github.com/libreokey/core.git", branch = "main" }

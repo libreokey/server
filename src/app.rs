@@ -15,10 +15,13 @@ use libreokey_protocol::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::achievements::{
+    AchievementService, AchievementStore, InMemoryAchievementStore, PostgresAchievementStore,
+};
 use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
 use crate::config::{ServerConfig, TlsMode};
 use crate::db::DatabasePool;
-use crate::match_engine::MatchManager;
+use crate::match_engine::{MatchManager, MatchManagerConfig};
 use crate::ws::{self, SERVER_VERSION};
 
 /// Observed connectivity state of the server's PostgreSQL backend.
@@ -86,6 +89,7 @@ pub struct AppState {
     db: Option<DatabasePool>,
     db_probe: Arc<dyn DatabaseProbe>,
     auth: Arc<AuthService>,
+    achievements: Arc<AchievementService>,
     matches: MatchManager,
     active_connections: Arc<AtomicUsize>,
 }
@@ -96,19 +100,29 @@ impl AppState {
         let db_probe: Arc<dyn DatabaseProbe> = Arc::new(db.clone());
         let auth_store: Arc<dyn AuthStore> = Arc::new(PostgresAuthStore::new(db.clone()));
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
-        let matches = MatchManager::from_server_config(&config);
+        let achievement_store: Arc<dyn AchievementStore> =
+            Arc::new(PostgresAchievementStore::new(db.clone()));
+        let achievements = Arc::new(AchievementService::new(
+            achievement_store,
+            config.auth.inactive_account_ttl_days,
+        ));
+        let matches = MatchManager::with_achievements(
+            MatchManagerConfig::from_server_config(&config),
+            Arc::clone(&achievements),
+        );
         Self {
             config,
             db: Some(db),
             db_probe,
             auth,
+            achievements,
             matches,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`])
-    /// using an in-memory authentication store.
+    /// using in-memory authentication and achievement stores.
     pub fn without_database(config: Arc<ServerConfig>) -> Self {
         Self::with_probe(
             config,
@@ -116,30 +130,55 @@ impl AppState {
         )
     }
 
-    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and an in-memory authentication
-    /// store for testing.
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and in-memory authentication and
+    /// achievement stores for testing.
     pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
         let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryAuthStore::new());
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
         Self::with_auth(config, db_probe, auth)
     }
 
-    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`].
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`],
+    /// sharing an in-memory [`AchievementService`] between HTTP/WS and [`MatchManager`].
     pub fn with_auth(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
         auth: Arc<AuthService>,
     ) -> Self {
-        let matches = MatchManager::from_server_config(&config);
-        Self::with_services(config, db_probe, auth, matches)
+        let achievement_store: Arc<dyn AchievementStore> =
+            Arc::new(InMemoryAchievementStore::new());
+        let achievements = Arc::new(AchievementService::new(
+            achievement_store,
+            config.auth.inactive_account_ttl_days,
+        ));
+        let matches = MatchManager::with_achievements(
+            MatchManagerConfig::from_server_config(&config),
+            Arc::clone(&achievements),
+        );
+        Self::with_all_services(config, db_probe, auth, achievements, matches)
     }
 
     /// Constructs [`AppState`] with custom [`DatabaseProbe`], [`AuthService`], and
     /// [`MatchManager`] instances (useful for deterministic or fast-timer integration tests).
+    ///
+    /// Automatically shares the [`AchievementService`] wired inside `matches`.
     pub fn with_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
         auth: Arc<AuthService>,
+        matches: MatchManager,
+    ) -> Self {
+        let achievements = Arc::clone(matches.achievements());
+        Self::with_all_services(config, db_probe, auth, achievements, matches)
+    }
+
+    /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
+    /// [`AchievementService`], and [`MatchManager`] instances.
+    pub fn with_all_services(
+        config: Arc<ServerConfig>,
+        db_probe: Arc<dyn DatabaseProbe>,
+        auth: Arc<AuthService>,
+        achievements: Arc<AchievementService>,
         matches: MatchManager,
     ) -> Self {
         Self {
@@ -147,6 +186,7 @@ impl AppState {
             db: None,
             db_probe,
             auth,
+            achievements,
             matches,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
@@ -165,6 +205,11 @@ impl AppState {
     /// Returns a reference to the central authentication service.
     pub fn auth(&self) -> &Arc<AuthService> {
         &self.auth
+    }
+
+    /// Returns a reference to the server-verified online achievements service.
+    pub fn achievements(&self) -> &Arc<AchievementService> {
+        &self.achievements
     }
 
     /// Returns a reference to the authoritative multiplayer [`MatchManager`].

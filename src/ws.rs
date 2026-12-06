@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket};
+use libreokey_achievements::RarestBadgeSelection;
 use libreokey_protocol::{
     AccountId, ClientEnvelope, ClientMessage, ErrorCode, HeartbeatPong, ProtocolError,
     ProtocolErrorPayload, ServerEnvelope, ServerHello, ServerMessage, decode_json,
@@ -27,10 +28,11 @@ struct AuthenticatedSession {
 }
 
 impl AuthenticatedSession {
-    fn player_identity(&self) -> PlayerIdentity {
+    fn player_identity(&self, rarest_badge: Option<RarestBadgeSelection>) -> PlayerIdentity {
         PlayerIdentity {
             account_id: self.account_id.clone(),
             username: self.username.clone(),
+            rarest_badge,
         }
     }
 }
@@ -58,13 +60,16 @@ impl SessionContext {
         }
     }
 
-    fn set_authenticated(&mut self, account_id: AccountId, username: String) {
+    fn set_authenticated(&mut self, account_id: AccountId, username: String) -> Option<Uuid> {
         if let Ok(account_uuid) = Uuid::parse_str(account_id.as_str()) {
             self.authenticated = Some(AuthenticatedSession {
                 account_id,
                 account_uuid,
                 username,
             });
+            Some(account_uuid)
+        } else {
+            None
         }
     }
 }
@@ -275,10 +280,12 @@ async fn handle_text_frame(
         ClientMessage::RegisterAccount(req) => {
             let reply = match state.auth().register_account(req, ctx.client_ip).await {
                 Ok(registered) => {
-                    ctx.set_authenticated(
+                    if let Some(account_uuid) = ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
-                    );
+                    ) {
+                        state.achievements().touch_active_account(account_uuid);
+                    }
                     disconnect_guard.bind_account(registered.account_id.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
@@ -288,11 +295,14 @@ async fn handle_text_frame(
         }
         ClientMessage::LoginAccount(req) => {
             let reply = match state.auth().login_account(req, ctx.client_ip).await {
-                Ok(authenticated) => {
-                    ctx.set_authenticated(
+                Ok(mut authenticated) => {
+                    if let Some(account_uuid) = ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
-                    );
+                    ) {
+                        state.achievements().touch_active_account(account_uuid);
+                        authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
+                    }
                     disconnect_guard.bind_account(authenticated.account_id.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
@@ -303,10 +313,12 @@ async fn handle_text_frame(
         ClientMessage::RecoverAccount(req) => {
             let reply = match state.auth().recover_account(req, ctx.client_ip).await {
                 Ok(registered) => {
-                    ctx.set_authenticated(
+                    if let Some(account_uuid) = ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
-                    );
+                    ) {
+                        state.achievements().touch_active_account(account_uuid);
+                    }
                     disconnect_guard.bind_account(registered.account_id.clone());
                     ServerEnvelope::reply(request_id, registered)
                 }
@@ -316,11 +328,14 @@ async fn handle_text_frame(
         }
         ClientMessage::ResumeSession(req) => {
             let reply = match state.auth().resume_session(req, ctx.client_ip).await {
-                Ok(authenticated) => {
-                    ctx.set_authenticated(
+                Ok(mut authenticated) => {
+                    if let Some(account_uuid) = ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
-                    );
+                    ) {
+                        state.achievements().touch_active_account(account_uuid);
+                        authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
+                    }
                     disconnect_guard.bind_account(authenticated.account_id.clone());
                     ServerEnvelope::reply(request_id, authenticated)
                 }
@@ -328,13 +343,23 @@ async fn handle_text_frame(
             };
             let _ = outbound_tx.send(reply);
         }
+        ClientMessage::ListTables(req) => {
+            let Some(_session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state
+                .matches()
+                .list_tables(outbound_tx.clone(), req, request_id);
+        }
         ClientMessage::CreateTable(req) => {
             let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
             else {
                 return;
             };
+            let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
             state.matches().create_table(
-                session.player_identity(),
+                session.player_identity(rarest_badge),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,
@@ -346,8 +371,23 @@ async fn handle_text_frame(
             else {
                 return;
             };
+            let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
             state.matches().join_table(
-                session.player_identity(),
+                session.player_identity(rarest_badge),
+                ctx.conn_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::JoinByRoomCode(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
+            state.matches().join_by_room_code(
+                session.player_identity(rarest_badge),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,
@@ -380,38 +420,73 @@ async fn handle_text_frame(
             else {
                 return;
             };
-            state.matches().submit_action(
-                &session.account_id,
-                ctx.conn_id,
-                outbound_tx.clone(),
-                req,
-                request_id,
-            );
+            state
+                .matches()
+                .submit_action_async(
+                    &session.account_id,
+                    ctx.conn_id,
+                    outbound_tx.clone(),
+                    req,
+                    request_id,
+                )
+                .await;
         }
         ClientMessage::ReconnectTable(req) => {
             let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
             else {
                 return;
             };
-            state.matches().reconnect_table(
+            let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
+            state.matches().reconnect_table_with_badge(
                 &session.account_id,
+                Some(rarest_badge),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,
                 request_id,
             );
         }
-        ClientMessage::ListTables(_)
-        | ClientMessage::JoinByRoomCode(_)
-        | ClientMessage::SendQuickChat(_)
-        | ClientMessage::SetSeatMute(_) => {
-            let Some(_session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+        ClientMessage::SendQuickChat(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
             else {
                 return;
             };
-            let payload = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound)
-                .with_detail("reason", "lobby_service_pending");
-            let _ = outbound_tx.send(ServerEnvelope::reply(request_id, payload));
+            state.matches().send_quick_chat(
+                &session.account_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+        ClientMessage::SetSeatMute(req) => {
+            let Some(session) = require_authenticated(ctx, state, request_id, outbound_tx).await
+            else {
+                return;
+            };
+            state.matches().set_seat_mute(
+                &session.account_id,
+                outbound_tx.clone(),
+                req,
+                request_id,
+            );
+        }
+    }
+}
+
+async fn fetch_rarest_badge(state: &AppState, account_uuid: Uuid) -> Option<RarestBadgeSelection> {
+    match state
+        .achievements()
+        .rarest_badge_for_account(account_uuid)
+        .await
+    {
+        Ok(badge) => badge,
+        Err(err) => {
+            warn!(
+                error = %err,
+                account_id = %account_uuid,
+                "failed computing rarest online achievement badge for account"
+            );
+            None
         }
     }
 }
@@ -433,6 +508,9 @@ async fn require_authenticated(
             "failed updating account activity timestamp"
         );
     }
+    state
+        .achievements()
+        .touch_active_account(session.account_uuid);
     Some(session)
 }
 
