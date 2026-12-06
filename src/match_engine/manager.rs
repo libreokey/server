@@ -1,23 +1,30 @@
-//! Concurrent authoritative [`MatchManager`] coordinating tables, zero-leakage fan-out,
-//! turn timeouts, disconnect grace timers, and server-side AI turn execution.
+//! Concurrent authoritative [`MatchManager`] coordinating tables, public table browser filtering,
+//! collision-checked `OKY-XXXX` friend tables, quick chat cooldown/mute, zero-leakage fan-out,
+//! turn timeouts, disconnect grace timers, server-side AI turn execution, and server-verified
+//! online achievement dispatch.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use libreokey_achievements::RarestBadgeSelection;
 use libreokey_core::Seat;
 use libreokey_protocol::{
-    AccountId, CreateTable, ErrorCode, JoinTable, LeaveTable, ProtocolErrorPayload, ReconnectTable,
-    RequestId, ServerEnvelope, StartTableMatch, SubmitAction, TableId, TableKind, TableSnapshot,
+    AccountId, AchievementsUnlocked, CreateTable, ErrorCode, JoinByRoomCode, JoinTable, LeaveTable,
+    ListTables, ProtocolErrorPayload, ReconnectTable, RequestId, RoomCode, SendQuickChat,
+    ServerEnvelope, SetSeatMute, StartTableMatch, SubmitAction, TableBrowserFilter, TableId,
+    TableKind, TableList, TableSnapshot, TableSummary,
 };
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::achievements::{AchievementService, DEFAULT_ACTIVE_WINDOW_DAYS};
 use crate::config::ServerConfig;
 use crate::match_engine::session::{
-    OutboundDelivery, TableSession, generate_room_code, validate_and_normalize_rules,
+    CompletedRoundData, HashedTablePassword, OutboundDelivery, TableSession, generate_room_code,
+    matches_table_browser_filter, validate_and_normalize_rules,
 };
 use crate::match_engine::{
     ConnectionId, MatchManagerConfig, MatchRngProvider, OsCsprngProvider, PlayerIdentity,
@@ -30,8 +37,12 @@ const MAX_AI_DRIVER_STEPS: usize = 512;
 /// Upper bound on actions taken by a single turn-timeout fallback before yielding control.
 const MAX_TIMEOUT_FALLBACK_STEPS: usize = 32;
 
-/// Authoritative coordinator managing active tables, CSPRNG dealing, zero-leakage fan-out,
-/// disconnect grace timers, temporary AI takeover, and seat reclaim.
+/// Upper bound on CSPRNG room-code collision retry attempts before failing gracefully.
+const MAX_ROOM_CODE_ALLOCATION_ATTEMPTS: usize = 1024;
+
+/// Authoritative coordinator managing active tables, public table browser, `OKY-XXXX` friend
+/// tables, quick chat, CSPRNG dealing, zero-leakage fan-out, disconnect grace timers, temporary
+/// AI takeover, seat reclaim, and online achievement evaluation.
 #[derive(Clone)]
 pub struct MatchManager {
     inner: Arc<MatchManagerInner>,
@@ -40,6 +51,7 @@ pub struct MatchManager {
 struct MatchManagerInner {
     config: MatchManagerConfig,
     rng_provider: Arc<dyn MatchRngProvider>,
+    achievements: Arc<AchievementService>,
     next_conn_id: AtomicU64,
     registry: Mutex<RegistryState>,
 }
@@ -48,33 +60,69 @@ struct MatchManagerInner {
 struct RegistryState {
     tables: HashMap<TableId, Arc<Mutex<TableSession>>>,
     account_tables: HashMap<AccountId, TableId>,
+    room_code_tables: HashMap<RoomCode, TableId>,
 }
 
 impl MatchManager {
-    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`].
+    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`] and an in-memory
+    /// [`AchievementService`].
     pub fn new(config: MatchManagerConfig) -> Self {
-        Self::with_rng_provider(config, Arc::new(OsCsprngProvider))
+        Self::with_rng_and_achievements(
+            config,
+            Arc::new(OsCsprngProvider),
+            Arc::new(AchievementService::in_memory(DEFAULT_ACTIVE_WINDOW_DAYS)),
+        )
     }
 
     /// Creates a production [`MatchManager`] configured from [`ServerConfig`] and backed by
     /// [`OsCsprngProvider`].
     pub fn from_server_config(config: &ServerConfig) -> Self {
-        Self::new(MatchManagerConfig::from_server_config(config))
+        Self::with_achievements(
+            MatchManagerConfig::from_server_config(config),
+            Arc::new(AchievementService::in_memory(
+                config.auth.inactive_account_ttl_days,
+            )),
+        )
+    }
+
+    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`] and an explicit
+    /// [`AchievementService`] (e.g. PostgreSQL-backed in production).
+    pub fn with_achievements(
+        config: MatchManagerConfig,
+        achievements: Arc<AchievementService>,
+    ) -> Self {
+        Self::with_rng_and_achievements(config, Arc::new(OsCsprngProvider), achievements)
     }
 
     /// Creates a [`MatchManager`] with an explicit [`MatchRngProvider`] seam.
     ///
-    /// Production code MUST use [`Self::new`] / [`Self::from_server_config`] (`OsCsprngProvider`).
-    /// This constructor exists so unit and integration tests can inject
-    /// [`crate::match_engine::SeededRngProvider`] for reproducible deals.
+    /// Production code MUST use [`Self::new`] / [`Self::from_server_config`] /
+    /// [`Self::with_achievements`] (`OsCsprngProvider`). This constructor exists so unit and
+    /// integration tests can inject [`crate::match_engine::SeededRngProvider`] for reproducible
+    /// deals.
     pub fn with_rng_provider(
         config: MatchManagerConfig,
         rng_provider: Arc<dyn MatchRngProvider>,
+    ) -> Self {
+        Self::with_rng_and_achievements(
+            config,
+            rng_provider,
+            Arc::new(AchievementService::in_memory(DEFAULT_ACTIVE_WINDOW_DAYS)),
+        )
+    }
+
+    /// Creates a [`MatchManager`] with explicit [`MatchRngProvider`] and [`AchievementService`]
+    /// seams for deterministic end-to-end tests.
+    pub fn with_rng_and_achievements(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
     ) -> Self {
         Self {
             inner: Arc::new(MatchManagerInner {
                 config,
                 rng_provider,
+                achievements,
                 next_conn_id: AtomicU64::new(1),
                 registry: Mutex::new(RegistryState::default()),
             }),
@@ -84,6 +132,11 @@ impl MatchManager {
     /// Returns the immutable runtime configuration of this manager.
     pub fn config(&self) -> &MatchManagerConfig {
         &self.inner.config
+    }
+
+    /// Returns the shared [`AchievementService`] wired into this manager.
+    pub fn achievements(&self) -> &Arc<AchievementService> {
+        &self.inner.achievements
     }
 
     /// Allocates a globally unique [`ConnectionId`] for a newly accepted WebSocket session.
@@ -103,7 +156,45 @@ impl MatchManager {
         Some(guard.snapshot())
     }
 
-    /// Handles `ClientMessage::CreateTable`, seating the host at [`Seat::South`].
+    /// Returns visible public lobby [`TableSummary`] entries matching `filter`, ordered
+    /// deterministically (waiting tables first, then most humans, then name and table ID).
+    ///
+    /// Private [`TableKind::FriendTable`] rooms and finished tables are never returned.
+    pub fn list_table_summaries(&self, filter: &TableBrowserFilter) -> Vec<TableSummary> {
+        let tables: Vec<Arc<Mutex<TableSession>>> =
+            self.lock_registry().tables.values().cloned().collect();
+
+        let mut summaries = Vec::new();
+        for table in tables {
+            let session = lock_session(&table);
+            if session.is_finished() {
+                continue;
+            }
+            let summary = session.snapshot().summary();
+            if matches_table_browser_filter(&summary, filter) {
+                summaries.push(summary);
+            }
+        }
+
+        summaries.sort_by(|a, b| {
+            a.in_progress
+                .cmp(&b.in_progress)
+                .then_with(|| b.human_count.cmp(&a.human_count))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.table_id.as_str().cmp(b.table_id.as_str()))
+        });
+        summaries
+    }
+
+    /// Handles `ClientMessage::ListTables`, replying with `ServerMessage::TableList`.
+    pub fn list_tables(&self, sender: SeatSender, req: ListTables, request_id: Option<RequestId>) {
+        let tables = self.list_table_summaries(&req.filter);
+        let _ = sender.send(ServerEnvelope::reply(request_id, TableList { tables }));
+    }
+
+    /// Handles `ClientMessage::CreateTable`, seating the host at [`Seat::South`], hashing any
+    /// optional password, and allocating a collision-checked `OKY-XXXX` [`RoomCode`] for
+    /// [`TableKind::FriendTable`] rooms.
     pub fn create_table(
         &self,
         player: PlayerIdentity,
@@ -132,8 +223,10 @@ impl MatchManager {
             }
         };
 
-        let password = req.password.filter(|pw| !pw.is_empty());
-        let room_code = (req.kind == TableKind::FriendTable).then(generate_room_code);
+        let password_hash = req
+            .password
+            .filter(|pw| !pw.is_empty())
+            .map(|pw| HashedTablePassword::hash(&pw));
         let table_id = TableId::new(Uuid::new_v4().to_string())
             .expect("UUID v4 string is always a valid TableId");
 
@@ -145,13 +238,26 @@ impl MatchManager {
                 return;
             }
 
+            let room_code = if req.kind == TableKind::FriendTable {
+                let Some(code) = allocate_unique_room_code_with(&mut reg, generate_room_code)
+                else {
+                    let err = ProtocolErrorPayload::from_code(ErrorCode::RoomCodeInvalid)
+                        .with_detail("reason", "unable to allocate unique room code");
+                    let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                    return;
+                };
+                Some(code)
+            } else {
+                None
+            };
+
             let account_id = player.account_id.clone();
             let (session, joined) = TableSession::new(
                 table_id.clone(),
-                room_code,
+                room_code.clone(),
                 name,
                 req.kind,
-                password,
+                password_hash,
                 rules,
                 player,
                 conn_id,
@@ -160,7 +266,10 @@ impl MatchManager {
 
             reg.tables
                 .insert(table_id.clone(), Arc::new(Mutex::new(session)));
-            reg.account_tables.insert(account_id, table_id);
+            reg.account_tables.insert(account_id, table_id.clone());
+            if let Some(code) = room_code {
+                reg.room_code_tables.insert(code, table_id);
+            }
             ServerEnvelope::reply(request_id, joined)
         };
 
@@ -216,6 +325,156 @@ impl MatchManager {
         dispatch_all(deliveries);
     }
 
+    /// Handles `ClientMessage::JoinByRoomCode`, validating/normalizing the `OKY-XXXX` room code,
+    /// enforcing optional password verification and seat capacity, seating the player, and
+    /// broadcasting `TableUpdated`.
+    pub fn join_by_room_code(
+        &self,
+        player: PlayerIdentity,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: JoinByRoomCode,
+        request_id: Option<RequestId>,
+    ) {
+        let Ok(room_code) = RoomCode::parse(req.room_code.as_str()) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::RoomCodeInvalid);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let deliveries = {
+            let mut reg = self.lock_registry();
+            if self.is_account_in_active_table(&mut reg, &player.account_id) {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::AlreadyInTable);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            }
+
+            let Some(table_id) = reg.room_code_tables.get(&room_code).cloned() else {
+                let err = ProtocolErrorPayload::from_code(ErrorCode::RoomCodeInvalid);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            };
+
+            let Some(table) = reg.tables.get(&table_id).cloned() else {
+                reg.room_code_tables.remove(&room_code);
+                let err = ProtocolErrorPayload::from_code(ErrorCode::RoomCodeInvalid);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            };
+
+            let account_id = player.account_id.clone();
+            let mut session = lock_session(&table);
+            if session.is_finished() {
+                drop(session);
+                reg.room_code_tables.remove(&room_code);
+                let err = ProtocolErrorPayload::from_code(ErrorCode::RoomCodeInvalid);
+                let _ = sender.send(ServerEnvelope::reply(request_id, err));
+                return;
+            }
+
+            match session.join(
+                player,
+                req.password.as_deref(),
+                conn_id,
+                sender.clone(),
+                request_id,
+            ) {
+                Ok(deliveries) => {
+                    reg.account_tables.insert(account_id, table_id);
+                    deliveries
+                }
+                Err(err) => {
+                    drop(session);
+                    drop(reg);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            }
+        };
+
+        dispatch_all(deliveries);
+    }
+
+    /// Handles `ClientMessage::SendQuickChat`, enforcing seating, server-side per-player cooldown,
+    /// and per-seat recipient mute filtering.
+    pub fn send_quick_chat(
+        &self,
+        account_id: &AccountId,
+        sender: SeatSender,
+        req: SendQuickChat,
+        request_id: Option<RequestId>,
+    ) {
+        let Some(table) = self.get_table(&req.table_id) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let now_instant = Instant::now();
+        let now_ms = current_unix_time_ms();
+        let cooldown = self.inner.config.quick_chat_cooldown;
+
+        let deliveries = {
+            let mut session = lock_session(&table);
+            match session.send_quick_chat(
+                account_id,
+                req.phrase,
+                cooldown,
+                now_instant,
+                now_ms,
+                request_id,
+            ) {
+                Ok(deliveries) => deliveries,
+                Err(err) => {
+                    drop(session);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            }
+        };
+
+        dispatch_all(deliveries);
+    }
+
+    /// Handles `ClientMessage::SetSeatMute`, updating the caller's per-table muted seat set and
+    /// replying with `ServerMessage::MuteStateUpdated`.
+    pub fn set_seat_mute(
+        &self,
+        account_id: &AccountId,
+        sender: SeatSender,
+        req: SetSeatMute,
+        request_id: Option<RequestId>,
+    ) {
+        let Some(table) = self.get_table(&req.table_id) else {
+            let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
+            let _ = sender.send(ServerEnvelope::reply(request_id, err));
+            return;
+        };
+
+        let delivery = {
+            let mut session = lock_session(&table);
+            match session.set_seat_mute(
+                account_id,
+                req.target_seat,
+                req.muted,
+                Some(sender.clone()),
+                request_id,
+            ) {
+                Ok(delivery) => delivery,
+                Err(err) => {
+                    drop(session);
+                    let _ = sender.send(ServerEnvelope::reply(request_id, *err));
+                    return;
+                }
+            }
+        };
+
+        if let Some(delivery) = delivery {
+            delivery.send();
+        }
+    }
+
     /// Handles `ClientMessage::LeaveTable`.
     pub fn leave_table(
         &self,
@@ -248,8 +507,14 @@ impl MatchManager {
             }
 
             let should_spawn_ai = if outcome.remove_table {
+                let room_code = session.room_code.clone();
                 drop(session);
                 reg.tables.remove(&req.table_id);
+                if let Some(code) = room_code
+                    && reg.room_code_tables.get(&code) == Some(&req.table_id)
+                {
+                    reg.room_code_tables.remove(&code);
+                }
                 false
             } else if outcome.start_ai_driver && !session.ai_driver_active {
                 session.ai_driver_active = true;
@@ -285,7 +550,7 @@ impl MatchManager {
         let mut rng = self.inner.rng_provider.next_rng();
         let now_ms = current_unix_time_ms();
 
-        let (deliveries, schedule_turn, spawn_ai) = {
+        let (deliveries, schedule_turn, spawn_ai, completed_round) = {
             let mut session = lock_session(&table);
             let turn_timeout = self
                 .inner
@@ -307,12 +572,25 @@ impl MatchManager {
             } else {
                 false
             };
+            let completed = if outcome.round_finished {
+                session.take_completed_round_data()
+            } else {
+                None
+            };
 
-            (outcome.deliveries, outcome.schedule_turn_timeout, spawn_ai)
+            (
+                outcome.deliveries,
+                outcome.schedule_turn_timeout,
+                spawn_ai,
+                completed,
+            )
         };
 
         dispatch_all(deliveries);
 
+        if let Some(completed) = completed_round {
+            self.spawn_completed_round_evaluation(completed);
+        }
         if let Some((turn_seq, timeout)) = schedule_turn {
             self.arm_turn_timeout(req.table_id.clone(), turn_seq, timeout);
         }
@@ -323,6 +601,10 @@ impl MatchManager {
 
     /// Handles `ClientMessage::SubmitAction`, validating turn order, `turn_seq`, variant rules,
     /// and fanning out per-seat redacted events and zero-leakage `PlayerView`s.
+    ///
+    /// When the submitted action concludes the round, online achievements are evaluated
+    /// asynchronously if invoked inside a Tokio runtime (for deterministic awaited evaluation in
+    /// async callers like the WebSocket loop, prefer [`Self::submit_action_async`]).
     pub fn submit_action(
         &self,
         account_id: &AccountId,
@@ -331,14 +613,46 @@ impl MatchManager {
         req: SubmitAction,
         request_id: Option<RequestId>,
     ) {
+        if let Some(completed) =
+            self.submit_action_inner(account_id, conn_id, sender, req, request_id)
+        {
+            self.spawn_completed_round_evaluation(completed);
+        }
+    }
+
+    /// Async variant of [`Self::submit_action`] that awaits post-round server-verified online
+    /// achievement evaluation and `AchievementsUnlocked` dispatch before returning.
+    pub async fn submit_action_async(
+        &self,
+        account_id: &AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: SubmitAction,
+        request_id: Option<RequestId>,
+    ) {
+        if let Some(completed) =
+            self.submit_action_inner(account_id, conn_id, sender, req, request_id)
+        {
+            self.process_completed_round(completed).await;
+        }
+    }
+
+    fn submit_action_inner(
+        &self,
+        account_id: &AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: SubmitAction,
+        request_id: Option<RequestId>,
+    ) -> Option<CompletedRoundData> {
         let Some(table) = self.get_table(&req.table_id) else {
             let err = ProtocolErrorPayload::from_code(ErrorCode::TableNotFound);
             let _ = sender.send(ServerEnvelope::reply(request_id, err));
-            return;
+            return None;
         };
 
         let now_ms = current_unix_time_ms();
-        let (deliveries, schedule_turn, spawn_ai) = {
+        let (deliveries, schedule_turn, spawn_ai, completed_round) = {
             let mut session = lock_session(&table);
             let turn_timeout = self
                 .inner
@@ -358,7 +672,7 @@ impl MatchManager {
                 Err(err) => {
                     drop(session);
                     let _ = sender.send(ServerEnvelope::reply(request_id, *err));
-                    return;
+                    return None;
                 }
             };
 
@@ -368,8 +682,18 @@ impl MatchManager {
             } else {
                 false
             };
+            let completed = if outcome.round_finished {
+                session.take_completed_round_data()
+            } else {
+                None
+            };
 
-            (outcome.deliveries, outcome.schedule_turn_timeout, spawn_ai)
+            (
+                outcome.deliveries,
+                outcome.schedule_turn_timeout,
+                spawn_ai,
+                completed,
+            )
         };
 
         dispatch_all(deliveries);
@@ -380,6 +704,8 @@ impl MatchManager {
         if spawn_ai {
             self.spawn_ai_driver(req.table_id);
         }
+
+        completed_round
     }
 
     /// Handles `ClientMessage::ReconnectTable`, validating `(table_id, account_id, reconnect_token)`,
@@ -388,6 +714,20 @@ impl MatchManager {
     pub fn reconnect_table(
         &self,
         account_id: &AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+        req: ReconnectTable,
+        request_id: Option<RequestId>,
+    ) {
+        self.reconnect_table_with_badge(account_id, None, conn_id, sender, req, request_id);
+    }
+
+    /// Handles `ClientMessage::ReconnectTable` while optionally refreshing the reconnecting
+    /// player's rarest server-verified online achievement badge in the table snapshot.
+    pub fn reconnect_table_with_badge(
+        &self,
+        account_id: &AccountId,
+        refreshed_rarest_badge: Option<Option<RarestBadgeSelection>>,
         conn_id: ConnectionId,
         sender: SeatSender,
         req: ReconnectTable,
@@ -410,6 +750,7 @@ impl MatchManager {
             match session.reconnect(
                 account_id,
                 &req.reconnect_token,
+                refreshed_rarest_badge,
                 conn_id,
                 sender.clone(),
                 turn_timeout,
@@ -463,8 +804,14 @@ impl MatchManager {
                 reg.account_tables.remove(account_id);
             }
             if outcome.remove_table {
+                let room_code = session.room_code.clone();
                 drop(session);
                 reg.tables.remove(&table_id);
+                if let Some(code) = room_code
+                    && reg.room_code_tables.get(&code) == Some(&table_id)
+                {
+                    reg.room_code_tables.remove(&code);
+                }
             }
 
             (table_id, outcome.deliveries, outcome.schedule_grace)
@@ -475,6 +822,100 @@ impl MatchManager {
         if let Some((seat, generation)) = schedule_grace {
             self.arm_grace_timer(table_id, seat, generation, disconnect_grace);
         }
+    }
+
+    fn spawn_completed_round_evaluation(&self, completed: CompletedRoundData) {
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let manager = self.clone();
+        handle.spawn(async move {
+            manager.process_completed_round(completed).await;
+        });
+    }
+
+    async fn process_completed_round(&self, completed: CompletedRoundData) {
+        if completed.human_seats.is_empty() {
+            return;
+        }
+
+        let participants: Vec<(Seat, AccountId)> = completed
+            .human_seats
+            .iter()
+            .map(|p| (p.seat, p.account_id.clone()))
+            .collect();
+
+        let outcomes = match self
+            .inner
+            .achievements
+            .evaluate_online_round(
+                completed.table_kind,
+                completed.play_mode,
+                &completed.round,
+                &participants,
+                None,
+            )
+            .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                warn!(
+                    table_id = %completed.table_id,
+                    error = %err,
+                    "failed evaluating online achievements for completed round"
+                );
+                return;
+            }
+        };
+
+        let mut fallback_senders: HashMap<Seat, SeatSender> = completed
+            .human_seats
+            .into_iter()
+            .filter_map(|p| p.sender.map(|s| (p.seat, s)))
+            .collect();
+
+        let mut deliveries = Vec::new();
+        if let Some(table) = self.get_table(&completed.table_id) {
+            let mut session = lock_session(&table);
+            for outcome in outcomes {
+                session.set_seat_rarest_badge(outcome.seat, outcome.updated_rarest_badge.clone());
+                if outcome.unlocks.is_empty() {
+                    continue;
+                }
+                let sender = session.seats[outcome.seat.index()]
+                    .active_sender()
+                    .cloned()
+                    .or_else(|| fallback_senders.remove(&outcome.seat));
+                if let Some(sender) = sender {
+                    deliveries.push(OutboundDelivery {
+                        sender,
+                        envelope: ServerEnvelope::new(AchievementsUnlocked {
+                            table_id: Some(completed.table_id.clone()),
+                            unlocks: outcome.unlocks,
+                            updated_rarest_badge: outcome.updated_rarest_badge,
+                        }),
+                    });
+                }
+            }
+        } else {
+            for outcome in outcomes {
+                if outcome.unlocks.is_empty() {
+                    continue;
+                }
+                if let Some(sender) = fallback_senders.remove(&outcome.seat) {
+                    deliveries.push(OutboundDelivery {
+                        sender,
+                        envelope: ServerEnvelope::new(AchievementsUnlocked {
+                            table_id: Some(completed.table_id.clone()),
+                            unlocks: outcome.unlocks,
+                            updated_rarest_badge: outcome.updated_rarest_badge,
+                        }),
+                    });
+                }
+            }
+        }
+
+        dispatch_all(deliveries);
     }
 
     fn arm_grace_timer(
@@ -551,7 +992,7 @@ impl MatchManager {
         let tid = table_id.clone();
         let join_handle = handle.spawn(async move {
             tokio::time::sleep(timeout).await;
-            manager.handle_turn_timeout(tid, expected_turn_seq);
+            manager.handle_turn_timeout(tid, expected_turn_seq).await;
         });
 
         if let Some(table) = self.get_table(&table_id) {
@@ -566,7 +1007,7 @@ impl MatchManager {
         }
     }
 
-    fn handle_turn_timeout(&self, table_id: TableId, expected_turn_seq: u64) {
+    async fn handle_turn_timeout(&self, table_id: TableId, expected_turn_seq: u64) {
         let Some(table) = self.get_table(&table_id) else {
             return;
         };
@@ -574,7 +1015,7 @@ impl MatchManager {
         let mut rng = self.inner.rng_provider.next_rng();
         let now_ms = current_unix_time_ms();
 
-        let (deliveries, schedule_turn, spawn_ai) = {
+        let (deliveries, schedule_turn, spawn_ai, completed_round) = {
             let mut session = lock_session(&table);
             if !session.in_progress
                 || session.is_finished()
@@ -597,6 +1038,7 @@ impl MatchManager {
             let mut all_deliveries = Vec::new();
             let mut last_schedule = None;
             let mut should_spawn_ai = false;
+            let mut round_finished = false;
 
             for _ in 0..MAX_TIMEOUT_FALLBACK_STEPS {
                 let current_seat = match session.game.as_ref() {
@@ -613,6 +1055,7 @@ impl MatchManager {
                         last_schedule = outcome.schedule_turn_timeout;
                         should_spawn_ai = outcome.start_ai_driver;
                         if outcome.round_finished {
+                            round_finished = true;
                             break;
                         }
                     }
@@ -635,8 +1078,13 @@ impl MatchManager {
             } else {
                 false
             };
+            let completed = if round_finished {
+                session.take_completed_round_data()
+            } else {
+                None
+            };
 
-            (all_deliveries, last_schedule, spawn_ai)
+            (all_deliveries, last_schedule, spawn_ai, completed)
         };
 
         if !deliveries.is_empty() {
@@ -648,6 +1096,9 @@ impl MatchManager {
             dispatch_all(deliveries);
         }
 
+        if let Some(completed) = completed_round {
+            self.process_completed_round(completed).await;
+        }
         if let Some((turn_seq, timeout)) = schedule_turn {
             self.arm_turn_timeout(table_id.clone(), turn_seq, timeout);
         }
@@ -685,7 +1136,7 @@ impl MatchManager {
             let mut rng = self.inner.rng_provider.next_rng();
             let now_ms = current_unix_time_ms();
 
-            let (deliveries, schedule_turn, keep_going) = {
+            let (deliveries, schedule_turn, keep_going, completed_round) = {
                 let mut session = lock_session(&table);
                 let turn_timeout = self
                     .inner
@@ -698,15 +1149,21 @@ impl MatchManager {
                         if !keep_going {
                             session.ai_driver_active = false;
                         }
+                        let completed = if outcome.round_finished {
+                            session.take_completed_round_data()
+                        } else {
+                            None
+                        };
                         (
                             outcome.deliveries,
                             outcome.schedule_turn_timeout,
                             keep_going,
+                            completed,
                         )
                     }
                     Ok(None) => {
                         session.ai_driver_active = false;
-                        (Vec::new(), None, false)
+                        (Vec::new(), None, false, None)
                     }
                     Err(err) => {
                         warn!(
@@ -715,13 +1172,16 @@ impl MatchManager {
                             "AI driver stopped after failing to choose a legal action"
                         );
                         session.ai_driver_active = false;
-                        (Vec::new(), None, false)
+                        (Vec::new(), None, false, None)
                     }
                 }
             };
 
             dispatch_all(deliveries);
 
+            if let Some(completed) = completed_round {
+                self.process_completed_round(completed).await;
+            }
             if let Some((turn_seq, timeout)) = schedule_turn {
                 self.arm_turn_timeout(table_id.clone(), turn_seq, timeout);
             }
@@ -767,6 +1227,27 @@ impl MatchManager {
     }
 }
 
+fn allocate_unique_room_code_with<F>(reg: &mut RegistryState, mut generator: F) -> Option<RoomCode>
+where
+    F: FnMut() -> RoomCode,
+{
+    for _ in 0..MAX_ROOM_CODE_ALLOCATION_ATTEMPTS {
+        let candidate = generator();
+        let Some(existing_table_id) = reg.room_code_tables.get(&candidate).cloned() else {
+            return Some(candidate);
+        };
+        let is_stale = match reg.tables.get(&existing_table_id) {
+            None => true,
+            Some(table) => lock_session(table).is_finished(),
+        };
+        if is_stale {
+            reg.room_code_tables.remove(&candidate);
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn lock_session(session: &Arc<Mutex<TableSession>>) -> std::sync::MutexGuard<'_, TableSession> {
     session
         .lock()
@@ -786,7 +1267,9 @@ mod tests {
     use libreokey_101::{FoldingMode, Okey101Config};
     use libreokey_classic::{ClassicAction, ClassicConfig};
     use libreokey_core::{Seat, TileId};
-    use libreokey_protocol::{GameActionPayload, ServerMessage, TableKind, TableRuleConfig};
+    use libreokey_protocol::{
+        GameActionPayload, QuickChatPhrase, ServerMessage, TableKind, TableRuleConfig,
+    };
     use libreokey_view::{ClassicPlayerEvent, PlayerEvent, PlayerView};
     use tokio::sync::mpsc;
 
@@ -794,10 +1277,10 @@ mod tests {
     use crate::match_engine::SeededRngProvider;
 
     fn test_player(idx: usize) -> PlayerIdentity {
-        PlayerIdentity {
-            account_id: AccountId::new(format!("acc-player-{idx}")).unwrap(),
-            username: format!("Player{idx}"),
-        }
+        PlayerIdentity::new(
+            AccountId::new(format!("acc-player-{idx}")).unwrap(),
+            format!("Player{idx}"),
+        )
     }
 
     fn fast_test_config() -> MatchManagerConfig {
@@ -805,8 +1288,169 @@ mod tests {
             disconnect_grace: Duration::from_millis(60),
             turn_timeout_override: None,
             ai_step_delay: Duration::ZERO,
+            quick_chat_cooldown: Duration::from_millis(80),
             ..MatchManagerConfig::default()
         }
+    }
+
+    #[test]
+    fn room_code_allocator_skips_active_collisions_and_reclaims_stale_codes() {
+        let mut reg = RegistryState::default();
+        let c1 = RoomCode::parse("OKY-ABCD").unwrap();
+        let c2 = RoomCode::parse("OKY-EFGH").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let tid = TableId::new("table-active").unwrap();
+        let (session, _) = TableSession::new(
+            tid.clone(),
+            Some(c1.clone()),
+            "Active Friend".to_owned(),
+            TableKind::FriendTable,
+            None,
+            TableRuleConfig::classic(ClassicConfig::solo()),
+            test_player(0),
+            ConnectionId(1),
+            tx,
+        );
+        reg.tables
+            .insert(tid.clone(), Arc::new(Mutex::new(session)));
+        reg.room_code_tables.insert(c1.clone(), tid);
+
+        let mut seq = [c1.clone(), c1.clone(), c2.clone()].into_iter();
+        let allocated = allocate_unique_room_code_with(&mut reg, || seq.next().unwrap())
+            .expect("must skip colliding active code");
+        assert_eq!(allocated, c2);
+
+        // Removing the table makes c1 stale and immediately reclaimable.
+        reg.tables.clear();
+        let reclaimed = allocate_unique_room_code_with(&mut reg, || c1.clone())
+            .expect("must reclaim stale room code");
+        assert_eq!(reclaimed, c1);
+    }
+
+    #[tokio::test]
+    async fn quick_chat_cooldown_and_per_seat_mute_enforced_by_manager() {
+        let manager = MatchManager::new(fast_test_config());
+
+        let (tx0, mut rx0) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let p0 = test_player(0);
+        let p1 = test_player(1);
+        let p2 = test_player(2);
+
+        manager.create_table(
+            p0.clone(),
+            manager.allocate_connection_id(),
+            tx0.clone(),
+            CreateTable {
+                name: "Chat Table".to_owned(),
+                kind: TableKind::PublicCasual,
+                password: None,
+                rules: TableRuleConfig::classic(ClassicConfig::solo()),
+            },
+            Some(RequestId(1)),
+        );
+        let table_id = match rx0.recv().await.unwrap().message {
+            ServerMessage::TableJoined(j) => j.table.table_id,
+            other => panic!("expected TableJoined, got {other:?}"),
+        };
+
+        for (p, tx) in [(&p1, &tx1), (&p2, &tx2)] {
+            manager.join_table(
+                p.clone(),
+                manager.allocate_connection_id(),
+                tx.clone(),
+                JoinTable {
+                    table_id: table_id.clone(),
+                    password: None,
+                },
+                None,
+            );
+        }
+        for rx in [&mut rx0, &mut rx1, &mut rx2] {
+            while rx.try_recv().is_ok() {}
+        }
+
+        // First quick chat succeeds and reaches all 3 seated players.
+        manager.send_quick_chat(
+            &p0.account_id,
+            tx0.clone(),
+            SendQuickChat {
+                table_id: table_id.clone(),
+                phrase: QuickChatPhrase::GoodLuck,
+            },
+            Some(RequestId(10)),
+        );
+        for rx in [&mut rx0, &mut rx1, &mut rx2] {
+            match rx.recv().await.unwrap().message {
+                ServerMessage::QuickChatBroadcast(b) => {
+                    assert_eq!(b.from_seat, Seat::South);
+                    assert_eq!(b.phrase, QuickChatPhrase::GoodLuck);
+                }
+                other => panic!("expected QuickChatBroadcast, got {other:?}"),
+            }
+        }
+
+        // Immediate second send is rejected with ChatCooldownActive + retry_after_ms > 0.
+        manager.send_quick_chat(
+            &p0.account_id,
+            tx0.clone(),
+            SendQuickChat {
+                table_id: table_id.clone(),
+                phrase: QuickChatPhrase::NiceMove,
+            },
+            Some(RequestId(11)),
+        );
+        match rx0.recv().await.unwrap().message {
+            ServerMessage::Error(err) => {
+                assert_eq!(err.code, ErrorCode::ChatCooldownActive);
+                assert!(err.retry_after_ms.unwrap_or(0) > 0);
+            }
+            other => panic!("expected ChatCooldownActive error, got {other:?}"),
+        }
+
+        // Seat East (p1) mutes Seat South (p0).
+        manager.set_seat_mute(
+            &p1.account_id,
+            tx1.clone(),
+            SetSeatMute {
+                table_id: table_id.clone(),
+                target_seat: Seat::South,
+                muted: true,
+            },
+            Some(RequestId(12)),
+        );
+        match rx1.recv().await.unwrap().message {
+            ServerMessage::MuteStateUpdated(m) => {
+                assert_eq!(m.muted_seats, vec![Seat::South]);
+            }
+            other => panic!("expected MuteStateUpdated, got {other:?}"),
+        }
+
+        // After cooldown elapses, p0 sends again: p0 & p2 receive it, p1 does NOT.
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        manager.send_quick_chat(
+            &p0.account_id,
+            tx0.clone(),
+            SendQuickChat {
+                table_id: table_id.clone(),
+                phrase: QuickChatPhrase::WellPlayed,
+            },
+            Some(RequestId(13)),
+        );
+        assert!(matches!(
+            rx0.recv().await.unwrap().message,
+            ServerMessage::QuickChatBroadcast(_)
+        ));
+        assert!(matches!(
+            rx2.recv().await.unwrap().message,
+            ServerMessage::QuickChatBroadcast(_)
+        ));
+        assert!(
+            rx1.try_recv().is_err(),
+            "muted recipient must not receive QuickChatBroadcast from muted seat"
+        );
     }
 
     #[tokio::test]

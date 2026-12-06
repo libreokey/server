@@ -1,14 +1,16 @@
-//! Authoritative multiplayer match engine, CSPRNG dealing, zero-leakage fan-out, and disconnect
-//! grace / server AI takeover lifecycle for LibreOkey.
+//! Authoritative multiplayer match engine, CSPRNG dealing, zero-leakage fan-out, public table
+//! browser, `OKY-XXXX` friend tables, quick chat with cooldown/mute, and disconnect grace / server
+//! AI takeover lifecycle for LibreOkey.
 //!
 //! Submodules:
 //! - [`session`]: Per-table authoritative state machine ([`TableSession`]) wrapping
 //!   [`libreokey_classic::ClassicState`] and [`libreokey_101::Okey101State`], strict viewer-scoped
-//!   projection/event redaction via [`libreokey_view`], and zero-leakage AI moves via
-//!   [`libreokey_ai`].
-//! - [`manager`]: Concurrent [`MatchManager`] registry coordinating table lifecycle, per-seat
-//!   outbound WebSocket channels, disconnect grace timers, turn timeouts, and background AI
-//!   turn driving.
+//!   projection/event redaction via [`libreokey_view`], zero-leakage AI moves via [`libreokey_ai`],
+//!   hashed table passwords, quick-chat cooldown/mute tracking, and round-event capture for
+//!   server-verified achievements.
+//! - [`manager`]: Concurrent [`MatchManager`] registry coordinating table browser filtering,
+//!   collision-checked `OKY-XXXX` room codes, per-seat outbound WebSocket channels, disconnect
+//!   grace timers, turn timeouts, background AI turn driving, and post-round achievement dispatch.
 
 pub mod manager;
 pub mod session;
@@ -16,17 +18,19 @@ pub mod session;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use libreokey_achievements::RarestBadgeSelection;
 use libreokey_ai::AiDifficulty;
 use libreokey_core::{GameRng, OsCsprng, SeededRng, VariantId};
-use libreokey_protocol::{AccountId, ServerEnvelope};
+use libreokey_protocol::{AccountId, DEFAULT_QUICK_CHAT_COOLDOWN_MS, ServerEnvelope};
 use tokio::sync::mpsc;
 
 use crate::config::ServerConfig;
 
 pub use manager::MatchManager;
 pub use session::{
-    ActiveGameState, HumanConnectionState, OutboundDelivery, RawRoundEvents, ReconnectOutcome,
-    SeatSlot, TableSession,
+    ActiveGameState, CompletedRoundData, CompletedRoundParticipant, HashedTablePassword,
+    HumanConnectionState, OutboundDelivery, RawRoundEvents, ReconnectOutcome, SeatSlot,
+    TableSession, matches_table_browser_filter,
 };
 
 /// Default pacing delay between consecutive server-driven AI moves in production.
@@ -49,6 +53,25 @@ pub struct PlayerIdentity {
     pub account_id: AccountId,
     /// Canonical display username shown in table snapshots.
     pub username: String,
+    /// Player's rarest server-verified online achievement badge, if any.
+    pub rarest_badge: Option<RarestBadgeSelection>,
+}
+
+impl PlayerIdentity {
+    /// Creates a [`PlayerIdentity`] with no rarest badge attached.
+    pub fn new(account_id: AccountId, username: impl Into<String>) -> Self {
+        Self {
+            account_id,
+            username: username.into(),
+            rarest_badge: None,
+        }
+    }
+
+    /// Attaches a computed rarest online achievement badge to this identity.
+    pub fn with_rarest_badge(mut self, badge: Option<RarestBadgeSelection>) -> Self {
+        self.rarest_badge = badge;
+        self
+    }
 }
 
 /// Concrete [`GameRng`] seam for authoritative dealing and server-side AI tie-breaking.
@@ -138,6 +161,8 @@ pub struct MatchManagerConfig {
     pub disconnect_grace: Duration,
     /// Delay inserted between consecutive server AI steps so clients can observe transitions.
     pub ai_step_delay: Duration,
+    /// Per-player anti-spam cooldown enforced between quick-chat broadcasts.
+    pub quick_chat_cooldown: Duration,
 }
 
 impl MatchManagerConfig {
@@ -151,6 +176,7 @@ impl MatchManagerConfig {
             turn_timeout_override: None,
             disconnect_grace: Duration::from_secs(config.matchmaking.disconnect_grace_secs),
             ai_step_delay: DEFAULT_AI_STEP_DELAY,
+            quick_chat_cooldown: Duration::from_millis(DEFAULT_QUICK_CHAT_COOLDOWN_MS),
         }
     }
 

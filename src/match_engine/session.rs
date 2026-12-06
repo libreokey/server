@@ -1,30 +1,38 @@
 //! Authoritative per-table match session state machine, zero-leakage projection/redaction,
+//! hashed table passwords, quick-chat cooldown/mute, round-event capture for achievements,
 //! and disconnect/AI-takeover/reclaim transitions.
 
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use libreokey_101::{
     Okey101, Okey101Action, Okey101Config, Okey101Error, Okey101Event, Okey101State,
 };
+use libreokey_achievements::RarestBadgeSelection;
 use libreokey_ai::{AiDifficulty, AiError, SuggestedAction, choose_action};
 use libreokey_classic::{
     ClassicAction, ClassicConfig, ClassicError, ClassicEvent, ClassicOkey, ClassicState,
 };
-use libreokey_core::{GameRng, OkeyVariant, OsCsprng, Seat, VariantId};
+use libreokey_core::{GameRng, OkeyVariant, OsCsprng, PlayMode, Seat, VariantId};
 use libreokey_protocol::{
     AccountId, ErrorCode, GameActionPayload, MatchEventsBroadcast, MatchStateSync,
-    PlayerConnectionChanged, ProtocolErrorPayload, ROOM_CODE_ALPHABET, ROOM_CODE_PREFIX,
-    ROOM_CODE_SUFFIX_LEN, ReconnectToken, Reconnected, RequestId, RoomCode, SeatConnectionStatus,
-    SeatOccupancy, SeatOccupant, ServerEnvelope, TableId, TableJoined, TableKind, TableLeft,
-    TableRuleConfig, TableSnapshot, TableUpdated,
+    MuteStateUpdated, PlayerConnectionChanged, ProtocolErrorPayload, QuickChatBroadcast,
+    QuickChatPhrase, ROOM_CODE_ALPHABET, ROOM_CODE_PREFIX, ROOM_CODE_SUFFIX_LEN, ReconnectToken,
+    Reconnected, RequestId, RoomCode, SeatConnectionStatus, SeatOccupancy, SeatOccupant,
+    ServerEnvelope, TableBrowserFilter, TableId, TableJoined, TableKind, TableLeft,
+    TableRuleConfig, TableSnapshot, TableSummary, TableUpdated,
 };
 use libreokey_view::{
     PlayerEvent, PlayerView, filter_classic_events, filter_okey101_events, project_classic_view,
     project_okey101_view,
 };
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
+use crate::achievements::CompletedRoundSnapshot;
 use crate::auth::constant_time_eq;
 use crate::match_engine::{
     ConnectionId, MatchRng, PlayerIdentity, SeatSender, deadline_ms_after, parse_ai_difficulty,
@@ -32,6 +40,53 @@ use crate::match_engine::{
 
 /// Number of CSPRNG bytes in a generated single-table reconnect token (256 bits).
 pub const RECONNECT_TOKEN_BYTES: usize = 32;
+
+const TABLE_PASSWORD_DOMAIN: &[u8] = b"libreokey:table-password:v1:";
+const TABLE_PASSWORD_SALT_BYTES: usize = 16;
+
+/// Salted SHA-256 hash of an optional table join password.
+///
+/// Plaintext table passwords are never stored in memory or emitted over the wire; [`fmt::Debug`]
+/// is redacted so hashes and salts never appear in structured server logs either.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HashedTablePassword {
+    salt: [u8; TABLE_PASSWORD_SALT_BYTES],
+    digest: [u8; 32],
+}
+
+impl HashedTablePassword {
+    /// Hashes `plaintext` with a fresh 128-bit OS CSPRNG salt and domain-separated SHA-256.
+    pub fn hash(plaintext: &str) -> Self {
+        let mut salt = [0_u8; TABLE_PASSWORD_SALT_BYTES];
+        let mut rng = OsCsprng::new();
+        rng.fill_bytes(&mut salt);
+        let digest = compute_table_password_digest(&salt, plaintext);
+        Self { salt, digest }
+    }
+
+    /// Verifies `candidate` against this stored salted hash in constant time.
+    pub fn verify(&self, candidate: &str) -> bool {
+        let computed = compute_table_password_digest(&self.salt, candidate);
+        self.digest.ct_eq(&computed).into()
+    }
+}
+
+impl fmt::Debug for HashedTablePassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HashedTablePassword([REDACTED])")
+    }
+}
+
+fn compute_table_password_digest(
+    salt: &[u8; TABLE_PASSWORD_SALT_BYTES],
+    plaintext: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(TABLE_PASSWORD_DOMAIN);
+    hasher.update(salt);
+    hasher.update(plaintext.as_bytes());
+    hasher.finalize().into()
+}
 
 /// Single outbound [`ServerEnvelope`] queued for delivery to a connected human WebSocket channel.
 #[derive(Debug, Clone)]
@@ -77,18 +132,49 @@ pub enum HumanConnectionState {
     },
 }
 
+/// Human participant captured when an online round completes for server-verified achievement
+/// evaluation.
+#[derive(Debug, Clone)]
+pub struct CompletedRoundParticipant {
+    /// Seat occupied by the human player.
+    pub seat: Seat,
+    /// Stable account identifier of the human player.
+    pub account_id: AccountId,
+    /// Active outbound WebSocket channel at the time the round finished, if connected.
+    pub sender: Option<SeatSender>,
+}
+
+/// Complete authoritative round payload extracted once per finished round for online achievement
+/// evaluation.
+#[derive(Debug, Clone)]
+pub struct CompletedRoundData {
+    /// Table where the round completed.
+    pub table_id: TableId,
+    /// Table classification (`PublicCasual`, `FriendTable`, or `Ranked`).
+    pub table_kind: TableKind,
+    /// Play mode (`Solo` or `Partnership`).
+    pub play_mode: PlayMode,
+    /// Variant-specific complete round events and authoritative round summary.
+    pub round: CompletedRoundSnapshot,
+    /// Eligible seated human participants (excludes permanent AI bots and `AiTakeover` seats).
+    pub human_seats: Vec<CompletedRoundParticipant>,
+}
+
 /// Authoritative seat occupancy stored inside a [`TableSession`].
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeatSlot {
     /// Seat is currently vacant.
     Empty,
     /// Seat belongs to an authenticated human account (currently connected, in grace, or under
-    /// temporary server AI takeover while preserving reclaim rights).
+    /// temporary server AI takeover while preserving reclaim rights and mute preferences).
     Human {
         /// Stable account identifier of the seat owner.
         account_id: AccountId,
         /// Public display username of the seat owner.
         username: String,
+        /// Player's rarest server-verified online achievement badge, if any.
+        rarest_badge: Option<RarestBadgeSelection>,
         /// CSPRNG single-table reconnect token bound strictly to `(table_id, account_id, seat)`.
         reconnect_token: ReconnectToken,
         /// Active WebSocket connection, or `None` while disconnected.
@@ -97,6 +183,10 @@ pub enum SeatSlot {
         status: HumanConnectionState,
         /// Monotonic generation incremented on every disconnect/reconnect transition.
         grace_generation: u64,
+        /// Seats muted by this player for quick-chat broadcasts (preserved across reconnects).
+        muted_seats: BTreeSet<Seat>,
+        /// Monotonic instant of this player's last accepted quick-chat broadcast.
+        last_quick_chat_at: Option<Instant>,
     },
     /// Seat is permanently filled by a server-side AI bot (not reclaimable by a human).
     AiBot {
@@ -113,6 +203,7 @@ impl SeatSlot {
             Self::Human {
                 account_id,
                 username,
+                rarest_badge,
                 status,
                 ..
             } => match status {
@@ -120,13 +211,13 @@ impl SeatSlot {
                     account_id: account_id.clone(),
                     username: username.clone(),
                     connected: true,
-                    rarest_badge: None,
+                    rarest_badge: rarest_badge.clone(),
                 },
                 HumanConnectionState::DisconnectedGrace { .. } => SeatOccupant::Human {
                     account_id: account_id.clone(),
                     username: username.clone(),
                     connected: false,
-                    rarest_badge: None,
+                    rarest_badge: rarest_badge.clone(),
                 },
                 HumanConnectionState::AiTakeover { ai_difficulty } => SeatOccupant::AiBot {
                     difficulty: ai_difficulty.as_str().to_owned(),
@@ -317,6 +408,14 @@ impl RawRoundEvents {
                 .collect(),
         }
     }
+
+    fn extend_from(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Classic(dst), Self::Classic(src)) => dst.extend(src.iter().cloned()),
+            (Self::Okey101(dst), Self::Okey101(src)) => dst.extend(src.iter().cloned()),
+            _ => {}
+        }
+    }
 }
 
 /// Outcome of a match-mutating operation telling [`crate::match_engine::MatchManager`] which
@@ -380,8 +479,8 @@ pub struct TableSession {
     pub kind: TableKind,
     /// Normalized variant and gameplay rule configuration.
     pub rules: TableRuleConfig,
-    /// Optional join password stored privately on the server.
-    password: Option<String>,
+    /// Optional salted hash of the join password (plaintext is never stored).
+    password_hash: Option<HashedTablePassword>,
     /// Whether the match has started.
     pub in_progress: bool,
     /// Account identifier of the current table host.
@@ -390,6 +489,10 @@ pub struct TableSession {
     pub seats: [SeatSlot; 4],
     /// Authoritative game state once [`Self::in_progress`] is `true`.
     pub game: Option<ActiveGameState>,
+    /// Accumulated unredacted domain events for the active round (used for achievement evaluation).
+    round_events: Option<RawRoundEvents>,
+    /// Ensures round-end achievements are evaluated at most once per completed round.
+    round_achievements_evaluated: bool,
     /// Monotonically increasing authoritative turn/event sequence number (`0` before start).
     pub turn_seq: u64,
     /// Current human turn deadline in Unix milliseconds, if a human seat is on turn.
@@ -410,7 +513,7 @@ impl TableSession {
         room_code: Option<RoomCode>,
         name: String,
         kind: TableKind,
-        password: Option<String>,
+        password_hash: Option<HashedTablePassword>,
         rules: TableRuleConfig,
         creator: PlayerIdentity,
         conn_id: ConnectionId,
@@ -423,10 +526,13 @@ impl TableSession {
             SeatSlot::Human {
                 account_id: creator.account_id,
                 username: creator.username,
+                rarest_badge: creator.rarest_badge,
                 reconnect_token: reconnect_token.clone(),
                 connection: Some(ActiveConnection { conn_id, sender }),
                 status: HumanConnectionState::Connected,
                 grace_generation: 0,
+                muted_seats: BTreeSet::new(),
+                last_quick_chat_at: None,
             },
             SeatSlot::Empty,
             SeatSlot::Empty,
@@ -439,11 +545,13 @@ impl TableSession {
             name,
             kind,
             rules,
-            password,
+            password_hash,
             in_progress: false,
             host_account_id,
             seats,
             game: None,
+            round_events: None,
+            round_achievements_evaluated: false,
             turn_seq: 0,
             active_turn_deadline_ms: None,
             ai_driver_active: false,
@@ -486,7 +594,7 @@ impl TableSession {
             name: self.name.clone(),
             kind: self.kind,
             rules: self.rules.clone(),
-            has_password: self.password.is_some(),
+            has_password: self.password_hash.is_some(),
             in_progress: self.in_progress,
             host_account_id: self.host_account_id.clone(),
             seats,
@@ -510,6 +618,89 @@ impl TableSession {
         Seat::ALL
             .into_iter()
             .find(|&seat| self.seats[seat.index()].owner_account_id() == Some(account_id))
+    }
+
+    /// Updates the cached rarest online achievement badge for a human seat, returning `true` if
+    /// the badge value changed.
+    pub fn set_seat_rarest_badge(
+        &mut self,
+        seat: Seat,
+        badge: Option<RarestBadgeSelection>,
+    ) -> bool {
+        if let SeatSlot::Human { rarest_badge, .. } = &mut self.seats[seat.index()]
+            && *rarest_badge != badge
+        {
+            *rarest_badge = badge;
+            return true;
+        }
+        false
+    }
+
+    /// Extracts [`CompletedRoundData`] once when the active round finishes so online achievements
+    /// can be evaluated asynchronously outside the table mutex.
+    pub fn take_completed_round_data(&mut self) -> Option<CompletedRoundData> {
+        if !self.is_finished() || self.round_achievements_evaluated {
+            return None;
+        }
+
+        let round = match (self.game.as_ref()?, self.round_events.as_ref()) {
+            (ActiveGameState::Classic(state), Some(RawRoundEvents::Classic(events))) => {
+                let summary = state.summary()?.clone();
+                CompletedRoundSnapshot::Classic {
+                    events: events.clone(),
+                    summary,
+                }
+            }
+            (ActiveGameState::Okey101(state), Some(RawRoundEvents::Okey101(events))) => {
+                let summary = state.summary()?.clone();
+                CompletedRoundSnapshot::Okey101 {
+                    events: events.clone(),
+                    summary,
+                }
+            }
+            (ActiveGameState::Classic(state), _) => {
+                let summary = state.summary()?.clone();
+                CompletedRoundSnapshot::Classic {
+                    events: Vec::new(),
+                    summary,
+                }
+            }
+            (ActiveGameState::Okey101(state), _) => {
+                let summary = state.summary()?.clone();
+                CompletedRoundSnapshot::Okey101 {
+                    events: Vec::new(),
+                    summary,
+                }
+            }
+        };
+
+        let mut human_seats = Vec::new();
+        for seat in Seat::ALL {
+            if let SeatSlot::Human {
+                account_id, status, ..
+            } = &self.seats[seat.index()]
+            {
+                // Do not award server-verified achievements to seats controlled by AI takeover.
+                if matches!(status, HumanConnectionState::AiTakeover { .. }) {
+                    continue;
+                }
+                human_seats.push(CompletedRoundParticipant {
+                    seat,
+                    account_id: account_id.clone(),
+                    sender: self.seats[seat.index()].active_sender().cloned(),
+                });
+            }
+        }
+
+        self.round_achievements_evaluated = true;
+
+        Some(CompletedRoundData {
+            table_id: self.table_id.clone(),
+            table_kind: self.kind,
+            play_mode: self.rules.play_mode,
+            round,
+            human_seats,
+        })
     }
 
     /// Replaces the active human turn-timeout abort handle, cancelling any previous timer.
@@ -575,9 +766,9 @@ impl TableSession {
             ));
         }
 
-        if let Some(expected_pw) = self.password.as_deref() {
-            let provided = password.unwrap_or("");
-            if !constant_time_eq(expected_pw, provided) {
+        if let Some(expected_hash) = self.password_hash.as_ref() {
+            let valid = password.is_some_and(|candidate| expected_hash.verify(candidate));
+            if !valid {
                 return Err(Box::new(ProtocolErrorPayload::from_code(
                     ErrorCode::WrongTablePassword,
                 )));
@@ -604,10 +795,13 @@ impl TableSession {
         self.seats[empty_seat.index()] = SeatSlot::Human {
             account_id: player.account_id,
             username: player.username,
+            rarest_badge: player.rarest_badge,
             reconnect_token: reconnect_token.clone(),
             connection: Some(ActiveConnection { conn_id, sender }),
             status: HumanConnectionState::Connected,
             grace_generation: 0,
+            muted_seats: BTreeSet::new(),
+            last_quick_chat_at: None,
         };
 
         let snapshot = self.snapshot();
@@ -639,6 +833,161 @@ impl TableSession {
         }
 
         Ok(deliveries)
+    }
+
+    /// Processes a curated Quick Chat (`Kalıp Sohbet`) broadcast with server-enforced per-player
+    /// cooldown and per-seat recipient mute filtering.
+    ///
+    /// The sender always receives their own `QuickChatBroadcast` (correlated with `request_id`) so
+    /// the client UI renders it consistently.
+    pub fn send_quick_chat(
+        &mut self,
+        caller: &AccountId,
+        phrase: QuickChatPhrase,
+        cooldown: Duration,
+        now_instant: Instant,
+        now_ms: u64,
+        request_id: Option<RequestId>,
+    ) -> Result<Vec<OutboundDelivery>, Box<ProtocolErrorPayload>> {
+        let Some(from_seat) = self.seat_of_account(caller) else {
+            return Err(Box::new(ProtocolErrorPayload::from_code(
+                ErrorCode::PlayerNotSeated,
+            )));
+        };
+
+        let from_username = match &mut self.seats[from_seat.index()] {
+            SeatSlot::Human {
+                username,
+                status: HumanConnectionState::Connected,
+                connection: Some(_),
+                last_quick_chat_at,
+                ..
+            } => {
+                if !cooldown.is_zero()
+                    && let Some(last) = *last_quick_chat_at
+                {
+                    let elapsed = now_instant.saturating_duration_since(last);
+                    if elapsed < cooldown {
+                        let remaining = cooldown.saturating_sub(elapsed);
+                        let remaining_ms = u64::try_from(remaining.as_millis())
+                            .unwrap_or(u64::MAX)
+                            .max(1);
+                        return Err(Box::new(
+                            ProtocolErrorPayload::from_code(ErrorCode::ChatCooldownActive)
+                                .with_retry_after_ms(remaining_ms),
+                        ));
+                    }
+                }
+                *last_quick_chat_at = Some(now_instant);
+                username.clone()
+            }
+            SeatSlot::Human {
+                status: HumanConnectionState::AiTakeover { .. },
+                ..
+            } => {
+                return Err(Box::new(ProtocolErrorPayload::from_code(
+                    ErrorCode::SeatReplacedByAi,
+                )));
+            }
+            _ => {
+                return Err(Box::new(ProtocolErrorPayload::from_code(
+                    ErrorCode::PlayerNotSeated,
+                )));
+            }
+        };
+
+        let broadcast = QuickChatBroadcast {
+            table_id: self.table_id.clone(),
+            from_seat,
+            from_username,
+            phrase,
+            sent_at_ms: now_ms,
+        };
+
+        let mut deliveries = Vec::with_capacity(4);
+        for seat in Seat::ALL {
+            let SeatSlot::Human {
+                connection: Some(conn),
+                status: HumanConnectionState::Connected,
+                muted_seats,
+                ..
+            } = &self.seats[seat.index()]
+            else {
+                continue;
+            };
+
+            if seat != from_seat && muted_seats.contains(&from_seat) {
+                continue;
+            }
+
+            let envelope = if seat == from_seat {
+                ServerEnvelope::reply(request_id, broadcast.clone())
+            } else {
+                ServerEnvelope::new(broadcast.clone())
+            };
+            deliveries.push(OutboundDelivery {
+                sender: conn.sender.clone(),
+                envelope,
+            });
+        }
+
+        Ok(deliveries)
+    }
+
+    /// Updates a seated human player's per-table muted seat set (preserved across reconnects) and
+    /// returns a deterministic [`MuteStateUpdated`] reply.
+    pub fn set_seat_mute(
+        &mut self,
+        caller: &AccountId,
+        target_seat: Seat,
+        muted: bool,
+        fallback_sender: Option<SeatSender>,
+        request_id: Option<RequestId>,
+    ) -> Result<Option<OutboundDelivery>, Box<ProtocolErrorPayload>> {
+        let Some(caller_seat) = self.seat_of_account(caller) else {
+            return Err(Box::new(ProtocolErrorPayload::from_code(
+                ErrorCode::PlayerNotSeated,
+            )));
+        };
+
+        let (sorted_muted, sender) = match &mut self.seats[caller_seat.index()] {
+            SeatSlot::Human {
+                muted_seats,
+                connection,
+                ..
+            } => {
+                if muted {
+                    muted_seats.insert(target_seat);
+                } else {
+                    muted_seats.remove(&target_seat);
+                }
+                let sorted: Vec<Seat> = Seat::ALL
+                    .into_iter()
+                    .filter(|s| muted_seats.contains(s))
+                    .collect();
+                let sender = connection
+                    .as_ref()
+                    .map(|c| c.sender.clone())
+                    .or(fallback_sender);
+                (sorted, sender)
+            }
+            _ => {
+                return Err(Box::new(ProtocolErrorPayload::from_code(
+                    ErrorCode::PlayerNotSeated,
+                )));
+            }
+        };
+
+        Ok(sender.map(|s| OutboundDelivery {
+            sender: s,
+            envelope: ServerEnvelope::reply(
+                request_id,
+                MuteStateUpdated {
+                    table_id: self.table_id.clone(),
+                    muted_seats: sorted_muted,
+                },
+            ),
+        }))
     }
 
     /// Processes a voluntary `LeaveTable` request from `account_id`.
@@ -783,6 +1132,8 @@ impl TableSession {
         self.in_progress = true;
         self.turn_seq = 1;
         self.game = Some(game);
+        self.round_events = Some(raw_events.clone());
+        self.round_achievements_evaluated = false;
 
         let (schedule_turn_timeout, start_ai_driver, round_finished) =
             self.refresh_turn_deadline(turn_timeout, now_ms);
@@ -882,6 +1233,11 @@ impl TableSession {
         }
 
         let raw_events = game.apply_action(seat, action)?;
+        if let Some(acc) = self.round_events.as_mut() {
+            acc.extend_from(&raw_events);
+        } else {
+            self.round_events = Some(raw_events.clone());
+        }
         self.turn_seq = self.turn_seq.saturating_add(1);
         self.cancel_turn_timer();
 
@@ -947,6 +1303,11 @@ impl TableSession {
             }
         };
 
+        if let Some(acc) = self.round_events.as_mut() {
+            acc.extend_from(&raw_events);
+        } else {
+            self.round_events = Some(raw_events.clone());
+        }
         self.turn_seq = self.turn_seq.saturating_add(1);
         self.cancel_turn_timer();
 
@@ -1135,14 +1496,16 @@ impl TableSession {
     }
 
     /// Validates `reconnect_token` and `account_id`, reclaims the seat from either
-    /// `DisconnectedGrace` or `AiTakeover`, cancels any pending grace timer, broadcasts
-    /// `PlayerConnectionChanged(Reclaimed)` + `TableUpdated` to the table, and sends
-    /// `ServerMessage::Reconnected` with a fresh zero-leakage [`PlayerView`].
+    /// `DisconnectedGrace` or `AiTakeover` (preserving per-seat quick-chat mute preferences),
+    /// cancels any pending grace timer, broadcasts `PlayerConnectionChanged(Reclaimed)` +
+    /// `TableUpdated` to the table, and sends `ServerMessage::Reconnected` with a fresh
+    /// zero-leakage [`PlayerView`].
     #[allow(clippy::too_many_arguments)]
     pub fn reconnect(
         &mut self,
         account_id: &AccountId,
         provided_token: &ReconnectToken,
+        refreshed_rarest_badge: Option<Option<RarestBadgeSelection>>,
         conn_id: ConnectionId,
         sender: SeatSender,
         turn_timeout: Duration,
@@ -1189,12 +1552,16 @@ impl TableSession {
             connection,
             status,
             grace_generation,
+            rarest_badge,
             ..
         } = &mut self.seats[seat.index()]
         {
             *grace_generation = grace_generation.saturating_add(1);
             *connection = Some(ActiveConnection { conn_id, sender });
             *status = HumanConnectionState::Connected;
+            if let Some(updated_badge) = refreshed_rarest_badge {
+                *rarest_badge = updated_badge;
+            }
         }
 
         // If the reclaimed human is currently on turn and had no human deadline (e.g. reclaimed
@@ -1391,6 +1758,67 @@ impl Drop for TableSession {
     }
 }
 
+/// Evaluates whether a lobby [`TableSummary`] is visible in the public table browser and matches
+/// every criterion in `filter`.
+///
+/// Private [`TableKind::FriendTable`] rooms are strictly invite-by-room-code (`OKY-XXXX`) and are
+/// never exposed in public browser listings even if `filter.kind == Some(TableKind::FriendTable)`.
+pub fn matches_table_browser_filter(summary: &TableSummary, filter: &TableBrowserFilter) -> bool {
+    if summary.kind == TableKind::FriendTable {
+        return false;
+    }
+
+    match filter.kind {
+        None => {
+            if summary.kind != TableKind::PublicCasual {
+                return false;
+            }
+        }
+        Some(expected_kind) => {
+            if summary.kind != expected_kind {
+                return false;
+            }
+        }
+    }
+
+    if let Some(ref expected_variant) = filter.variant_id
+        && summary.variant_id != *expected_variant
+    {
+        return false;
+    }
+
+    if let Some(expected_mode) = filter.play_mode
+        && summary.play_mode != expected_mode
+    {
+        return false;
+    }
+
+    if filter.hide_full && summary.human_count.saturating_add(summary.ai_count) >= 4 {
+        return false;
+    }
+
+    if filter.hide_in_progress && summary.in_progress {
+        return false;
+    }
+
+    if filter.hide_password_protected && summary.has_password {
+        return false;
+    }
+
+    if let Some(ref raw_query) = filter.search_query {
+        let query = raw_query.trim().to_lowercase();
+        if !query.is_empty() {
+            let name_matches = summary.name.to_lowercase().contains(&query);
+            let host_matches = summary.host_username.to_lowercase().contains(&query);
+            if !name_matches && !host_matches {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 /// Validates and normalizes [`TableRuleConfig`] against the server's supported variants.
 pub fn validate_and_normalize_rules(
     mut rules: TableRuleConfig,
@@ -1585,5 +2013,81 @@ trait OptionReplaceExt<T> {
 impl<T> OptionReplaceExt<T> for Option<T> {
     fn replace_opt(&mut self, value: Option<T>) -> Option<T> {
         std::mem::replace(self, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_table_password_uses_unique_salts_verifies_and_redacts_debug() {
+        let h1 = HashedTablePassword::hash("SecretRoom42!");
+        let h2 = HashedTablePassword::hash("SecretRoom42!");
+        assert_ne!(h1, h2, "each table password must receive a unique salt");
+        assert!(h1.verify("SecretRoom42!"));
+        assert!(h2.verify("SecretRoom42!"));
+        assert!(!h1.verify("WrongPassword"));
+        assert!(!h1.verify(""));
+
+        let dbg = format!("{h1:?}");
+        assert!(!dbg.contains("SecretRoom42!"));
+        assert!(dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn table_browser_filter_excludes_friend_tables_and_applies_all_predicates() {
+        let casual_classic = TableSummary {
+            table_id: TableId::new("t-1").unwrap(),
+            room_code: None,
+            name: "Anadolu Classic".to_owned(),
+            kind: TableKind::PublicCasual,
+            variant_id: VariantId::new(VariantId::CLASSIC).unwrap(),
+            play_mode: PlayMode::Solo,
+            human_count: 2,
+            ai_count: 0,
+            has_password: false,
+            in_progress: false,
+            host_username: "AhmetHost".to_owned(),
+        };
+        let friend_table = TableSummary {
+            room_code: Some(generate_room_code()),
+            kind: TableKind::FriendTable,
+            ..casual_classic.clone()
+        };
+
+        assert!(matches_table_browser_filter(
+            &casual_classic,
+            &TableBrowserFilter::default()
+        ));
+        assert!(!matches_table_browser_filter(
+            &friend_table,
+            &TableBrowserFilter::default()
+        ));
+        assert!(
+            !matches_table_browser_filter(
+                &friend_table,
+                &TableBrowserFilter {
+                    kind: Some(TableKind::FriendTable),
+                    ..TableBrowserFilter::default()
+                }
+            ),
+            "private FriendTable must never be exposed in public table browser"
+        );
+
+        assert!(matches_table_browser_filter(
+            &casual_classic,
+            &TableBrowserFilter {
+                search_query: Some("ahmet".to_owned()),
+                ..TableBrowserFilter::default()
+            }
+        ));
+        assert!(!matches_table_browser_filter(
+            &casual_classic,
+            &TableBrowserFilter {
+                search_query: Some("nonexistent".to_owned()),
+                ..TableBrowserFilter::default()
+            }
+        ));
     }
 }
