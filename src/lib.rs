@@ -12,6 +12,9 @@
 //!   collision-checked `OKY-XXXX` friend tables, quick chat with cooldown/mute, CSPRNG tile
 //!   dealing, zero-information-leakage `PlayerView`/event fan-out, turn timeouts, disconnect grace
 //!   window, temporary server AI takeover, and seat reclaim
+//! - [`ranked`]: Pure game-point OpenSkill Plackett-Luce rating engine, 4 independent ranked
+//!   ladders (Klasik/101 × Solo/Partnership with solo+duo queuing), skill-proximity matchmaking
+//!   with widening windows and pluggable policy guards, and rolling 7/30/365-day leaderboards
 //! - [`app`]: Shared [`app::AppState`], health/readiness probes, and Axum HTTP/WebSocket router
 //! - [`ws`]: Authoritative WebSocket session handler speaking `libreokey-protocol` JSON envelopes
 //! - [`tls`]: Direct `rustls` TLS termination, reverse-proxy TCP listener, and graceful shutdown
@@ -22,5 +25,6 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod match_engine;
+pub mod ranked;
 pub mod tls;
 pub mod ws;

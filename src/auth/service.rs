@@ -22,13 +22,27 @@ use crate::auth::crypto::{
 };
 use crate::auth::pow::verify_pow;
 use crate::auth::rate_limit::{IpRateLimiter, RateLimitBucket, RateLimitConfig};
-use crate::auth::store::{AuthStore, AuthStoreError, NewAccount, NewSession};
+use crate::auth::store::{
+    AccountRecord, AuthStore, AuthStoreError, NewAccount, NewSession, SessionRecord,
+};
 use crate::auth::suggestions::{DEFAULT_SUGGESTION_COUNT, suggest_available_usernames};
 use crate::config::AuthSection;
+use thiserror::Error;
 
 /// Result type returned by [`AuthService`] operations, boxing [`ProtocolErrorPayload`] to keep
 /// the stack footprint of happy-path results small.
 pub type AuthResult<T> = Result<T, Box<ProtocolErrorPayload>>;
+
+/// Errors returned when validating an HTTP `Authorization: Bearer <session_token>` header.
+#[derive(Debug, Error)]
+pub enum BearerAuthError {
+    /// Provided bearer token is empty, expired, revoked, or belongs to a missing account.
+    #[error("invalid or expired session token")]
+    Unauthorized,
+    /// Underlying authentication store failure.
+    #[error("authentication store error: {0}")]
+    Store(#[from] AuthStoreError),
+}
 
 /// Authoritative email-less account and session authentication service.
 #[derive(Clone)]
@@ -552,6 +566,31 @@ impl AuthService {
             session_token: req.session_token,
             rarest_badge: None,
         })
+    }
+
+    /// Authenticates an HTTP `Authorization: Bearer <session_token>` token, refreshing
+    /// `last_active_at` and returning the active [`AccountRecord`] and [`SessionRecord`].
+    pub async fn authenticate_bearer_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<(AccountRecord, SessionRecord), BearerAuthError> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Err(BearerAuthError::Unauthorized);
+        }
+        let now = Utc::now();
+        let token_hash = hash_session_token(trimmed);
+        let Some(session) = self.store.find_valid_session(&token_hash, now).await? else {
+            return Err(BearerAuthError::Unauthorized);
+        };
+        let Some(account) = self.store.find_account_by_id(session.account_id).await? else {
+            return Err(BearerAuthError::Unauthorized);
+        };
+        let _ = self
+            .store
+            .touch_account_activity(account.id, None, now)
+            .await;
+        Ok((account, session))
     }
 
     /// Updates `last_active_at` to `Utc::now()` for an authenticated account.

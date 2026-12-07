@@ -10,7 +10,8 @@
 //!   server-verified achievements.
 //! - [`manager`]: Concurrent [`MatchManager`] registry coordinating table browser filtering,
 //!   collision-checked `OKY-XXXX` room codes, per-seat outbound WebSocket channels, disconnect
-//!   grace timers, turn timeouts, background AI turn driving, and post-round achievement dispatch.
+//!   grace timers, turn timeouts, background AI turn driving, and post-round achievement & ranked
+//!   OpenSkill dispatch.
 
 pub mod manager;
 pub mod session;
@@ -26,11 +27,12 @@ use tokio::sync::mpsc;
 
 use crate::config::ServerConfig;
 
-pub use manager::MatchManager;
+pub use manager::{CreatedRankedMatch, MatchManager};
 pub use session::{
     ActiveGameState, CompletedRoundData, CompletedRoundParticipant, HashedTablePassword,
-    HumanConnectionState, OutboundDelivery, RawRoundEvents, ReconnectOutcome, SeatSlot,
-    TableSession, matches_table_browser_filter,
+    HumanConnectionState, OutboundDelivery, RankedSeatAssignment, RankedSeatInit,
+    RankedStartOutcome, RawRoundEvents, ReconnectOutcome, SeatSlot, TableSession,
+    matches_table_browser_filter,
 };
 
 /// Default pacing delay between consecutive server-driven AI moves in production.

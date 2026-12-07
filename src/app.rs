@@ -22,6 +22,9 @@ use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
 use crate::config::{ServerConfig, TlsMode};
 use crate::db::DatabasePool;
 use crate::match_engine::{MatchManager, MatchManagerConfig};
+use crate::ranked::{
+    InMemoryRankedStore, PostgresRankedStore, RankedService, RankedStore, ranked_router,
+};
 use crate::ws::{self, SERVER_VERSION};
 
 /// Observed connectivity state of the server's PostgreSQL backend.
@@ -91,6 +94,7 @@ pub struct AppState {
     auth: Arc<AuthService>,
     achievements: Arc<AchievementService>,
     matches: MatchManager,
+    ranked: Arc<RankedService>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -106,10 +110,19 @@ impl AppState {
             achievement_store,
             config.auth.inactive_account_ttl_days,
         ));
-        let matches = MatchManager::with_achievements(
+        let ranked_store: Arc<dyn RankedStore> = Arc::new(PostgresRankedStore::new(db.clone()));
+        let matches = MatchManager::with_achievements_and_ranked(
             MatchManagerConfig::from_server_config(&config),
             Arc::clone(&achievements),
+            Arc::clone(&ranked_store),
         );
+        let ranked = Arc::new(RankedService::new(
+            ranked_store,
+            matches.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&achievements),
+            config.matchmaking.turn_timeout_secs,
+        ));
         Self {
             config,
             db: Some(db),
@@ -117,12 +130,13 @@ impl AppState {
             auth,
             achievements,
             matches,
+            ranked,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`])
-    /// using in-memory authentication and achievement stores.
+    /// using in-memory authentication, achievement, and ranked stores.
     pub fn without_database(config: Arc<ServerConfig>) -> Self {
         Self::with_probe(
             config,
@@ -130,8 +144,8 @@ impl AppState {
         )
     }
 
-    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and in-memory authentication and
-    /// achievement stores for testing.
+    /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and in-memory authentication,
+    /// achievement, and ranked stores for testing.
     pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
         let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryAuthStore::new());
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
@@ -139,7 +153,8 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`],
-    /// sharing an in-memory [`AchievementService`] between HTTP/WS and [`MatchManager`].
+    /// sharing in-memory [`AchievementService`] and [`RankedStore`] across HTTP/WS and
+    /// [`MatchManager`].
     pub fn with_auth(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -151,17 +166,26 @@ impl AppState {
             achievement_store,
             config.auth.inactive_account_ttl_days,
         ));
-        let matches = MatchManager::with_achievements(
+        let ranked_store: Arc<dyn RankedStore> = Arc::new(InMemoryRankedStore::new());
+        let matches = MatchManager::with_achievements_and_ranked(
             MatchManagerConfig::from_server_config(&config),
             Arc::clone(&achievements),
+            Arc::clone(&ranked_store),
         );
-        Self::with_all_services(config, db_probe, auth, achievements, matches)
+        let ranked = Arc::new(RankedService::new(
+            ranked_store,
+            matches.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&achievements),
+            config.matchmaking.turn_timeout_secs,
+        ));
+        Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
     }
 
     /// Constructs [`AppState`] with custom [`DatabaseProbe`], [`AuthService`], and
     /// [`MatchManager`] instances (useful for deterministic or fast-timer integration tests).
     ///
-    /// Automatically shares the [`AchievementService`] wired inside `matches`.
+    /// Automatically shares the [`AchievementService`] and [`RankedStore`] wired inside `matches`.
     pub fn with_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -173,13 +197,38 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
-    /// [`AchievementService`], and [`MatchManager`] instances.
+    /// [`AchievementService`], and [`MatchManager`] instances, reusing any [`RankedStore`]
+    /// attached to `matches` (or creating a fresh in-memory store).
     pub fn with_all_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
         auth: Arc<AuthService>,
         achievements: Arc<AchievementService>,
         matches: MatchManager,
+    ) -> Self {
+        let ranked_store = matches
+            .ranked_store()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(InMemoryRankedStore::new()));
+        let ranked = Arc::new(RankedService::new(
+            ranked_store,
+            matches.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&achievements),
+            config.matchmaking.turn_timeout_secs,
+        ));
+        Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
+    }
+
+    /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
+    /// [`AchievementService`], [`MatchManager`], and [`RankedService`] instances.
+    pub fn with_ranked(
+        config: Arc<ServerConfig>,
+        db_probe: Arc<dyn DatabaseProbe>,
+        auth: Arc<AuthService>,
+        achievements: Arc<AchievementService>,
+        matches: MatchManager,
+        ranked: Arc<RankedService>,
     ) -> Self {
         Self {
             config,
@@ -188,6 +237,7 @@ impl AppState {
             auth,
             achievements,
             matches,
+            ranked,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -215,6 +265,11 @@ impl AppState {
     /// Returns a reference to the authoritative multiplayer [`MatchManager`].
     pub fn matches(&self) -> &MatchManager {
         &self.matches
+    }
+
+    /// Returns a reference to the 4-ladder OpenSkill ranked matchmaking & leaderboard service.
+    pub fn ranked(&self) -> &Arc<RankedService> {
+        &self.ranked
     }
 
     /// Returns the current number of active WebSocket connections.
@@ -316,12 +371,13 @@ pub struct ReadyResponse {
     pub database: DatabaseStatus,
 }
 
-/// Builds the Axum [`Router`] exposing `/healthz`, `/readyz`, and `/ws`.
+/// Builds the Axum [`Router`] exposing `/healthz`, `/readyz`, `/ws`, and `/api/v1/ranked/...`.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/ws", get(ws_upgrade_handler))
+        .merge(ranked_router())
         .with_state(state)
 }
 

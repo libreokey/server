@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use libreokey_achievements::RarestBadgeSelection;
 use libreokey_core::Seat;
 use libreokey_protocol::{
     AccountId, AchievementsUnlocked, CreateTable, ErrorCode, JoinByRoomCode, JoinTable, LeaveTable,
     ListTables, ProtocolErrorPayload, ReconnectTable, RequestId, RoomCode, SendQuickChat,
     ServerEnvelope, SetSeatMute, StartTableMatch, SubmitAction, TableBrowserFilter, TableId,
-    TableKind, TableList, TableSnapshot, TableSummary,
+    TableKind, TableList, TableRuleConfig, TableSnapshot, TableSummary,
 };
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
@@ -23,13 +24,15 @@ use uuid::Uuid;
 use crate::achievements::{AchievementService, DEFAULT_ACTIVE_WINDOW_DAYS};
 use crate::config::ServerConfig;
 use crate::match_engine::session::{
-    CompletedRoundData, HashedTablePassword, OutboundDelivery, TableSession, generate_room_code,
+    ActiveConnection, CompletedRoundData, HashedTablePassword, OutboundDelivery,
+    RankedSeatAssignment, RankedSeatInit, TableSession, generate_room_code,
     matches_table_browser_filter, validate_and_normalize_rules,
 };
 use crate::match_engine::{
     ConnectionId, MatchManagerConfig, MatchRngProvider, OsCsprngProvider, PlayerIdentity,
     SeatSender, current_unix_time_ms,
 };
+use crate::ranked::{RankedLadder, RankedStore, record_completed_ranked_round};
 
 /// Upper bound on sequential AI steps within a single driver invocation to guarantee termination.
 const MAX_AI_DRIVER_STEPS: usize = 512;
@@ -48,10 +51,22 @@ pub struct MatchManager {
     inner: Arc<MatchManagerInner>,
 }
 
+/// Details of a newly created and started 4-player [`TableKind::Ranked`] match.
+#[derive(Debug, Clone)]
+pub struct CreatedRankedMatch {
+    /// Authoritative table identifier for the started ranked match.
+    pub table_id: TableId,
+    /// Ranked ladder this match is playing on.
+    pub ladder: RankedLadder,
+    /// Exact seat assignments and reconnect tokens in `Seat::ALL` order (`[South, East, North, West]`).
+    pub assignments: [RankedSeatAssignment; 4],
+}
+
 struct MatchManagerInner {
     config: MatchManagerConfig,
     rng_provider: Arc<dyn MatchRngProvider>,
     achievements: Arc<AchievementService>,
+    ranked_store: Option<Arc<dyn RankedStore>>,
     next_conn_id: AtomicU64,
     registry: Mutex<RegistryState>,
 }
@@ -61,6 +76,7 @@ struct RegistryState {
     tables: HashMap<TableId, Arc<Mutex<TableSession>>>,
     account_tables: HashMap<AccountId, TableId>,
     room_code_tables: HashMap<RoomCode, TableId>,
+    live_connections: HashMap<AccountId, ActiveConnection>,
 }
 
 impl MatchManager {
@@ -111,6 +127,22 @@ impl MatchManager {
         )
     }
 
+    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`], an explicit
+    /// [`AchievementService`], and an attached [`RankedStore`] for automatic OpenSkill rating
+    /// persistence on [`TableKind::Ranked`] completion.
+    pub fn with_achievements_and_ranked(
+        config: MatchManagerConfig,
+        achievements: Arc<AchievementService>,
+        ranked_store: Arc<dyn RankedStore>,
+    ) -> Self {
+        Self::with_rng_achievements_and_ranked(
+            config,
+            Arc::new(OsCsprngProvider),
+            achievements,
+            Some(ranked_store),
+        )
+    }
+
     /// Creates a [`MatchManager`] with explicit [`MatchRngProvider`] and [`AchievementService`]
     /// seams for deterministic end-to-end tests.
     pub fn with_rng_and_achievements(
@@ -118,11 +150,23 @@ impl MatchManager {
         rng_provider: Arc<dyn MatchRngProvider>,
         achievements: Arc<AchievementService>,
     ) -> Self {
+        Self::with_rng_achievements_and_ranked(config, rng_provider, achievements, None)
+    }
+
+    /// Creates a [`MatchManager`] with explicit [`MatchRngProvider`], [`AchievementService`],
+    /// and optional [`RankedStore`] seams.
+    pub fn with_rng_achievements_and_ranked(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
+        ranked_store: Option<Arc<dyn RankedStore>>,
+    ) -> Self {
         Self {
             inner: Arc::new(MatchManagerInner {
                 config,
                 rng_provider,
                 achievements,
+                ranked_store,
                 next_conn_id: AtomicU64::new(1),
                 registry: Mutex::new(RegistryState::default()),
             }),
@@ -137,6 +181,156 @@ impl MatchManager {
     /// Returns the shared [`AchievementService`] wired into this manager.
     pub fn achievements(&self) -> &Arc<AchievementService> {
         &self.inner.achievements
+    }
+
+    /// Returns the attached [`RankedStore`], if configured.
+    pub fn ranked_store(&self) -> Option<&Arc<dyn RankedStore>> {
+        self.inner.ranked_store.as_ref()
+    }
+
+    /// Registers an authenticated account's live WebSocket session so newly popped ranked matches
+    /// can push `TableJoined` and initial `MatchStateSync` frames immediately.
+    pub fn register_live_connection(
+        &self,
+        account_id: AccountId,
+        conn_id: ConnectionId,
+        sender: SeatSender,
+    ) {
+        let mut reg = self.lock_registry();
+        reg.live_connections
+            .insert(account_id, ActiveConnection { conn_id, sender });
+    }
+
+    /// Unregisters a live WebSocket session if `conn_id` still matches the active socket.
+    pub fn unregister_live_connection(&self, account_id: &AccountId, conn_id: ConnectionId) {
+        let mut reg = self.lock_registry();
+        if reg
+            .live_connections
+            .get(account_id)
+            .is_some_and(|conn| conn.conn_id == conn_id)
+        {
+            reg.live_connections.remove(account_id);
+        }
+    }
+
+    /// Returns `true` if `account_id` is currently seated in an active unfinished table.
+    pub fn is_account_in_active_table_public(&self, account_id: &AccountId) -> bool {
+        let mut reg = self.lock_registry();
+        self.is_account_in_active_table(&mut reg, account_id)
+    }
+
+    /// Returns `true` if `table_id` currently exists and has not yet finished.
+    pub fn is_table_active(&self, table_id: &TableId) -> bool {
+        let Some(table) = self.get_table(table_id) else {
+            return false;
+        };
+        !lock_session(&table).is_finished()
+    }
+
+    /// Creates a [`TableKind::Ranked`] match for `ladder`, seats all 4 players in exact
+    /// `[South, East, North, West]` order (respecting `TeamA = [South, North]` and
+    /// `TeamB = [East, West]` for partnerships), deals via the authoritative CSPRNG (or test RNG),
+    /// pushes live match frames to any already-connected WebSocket seats, and arms timers.
+    pub fn create_and_start_ranked_match(
+        &self,
+        ladder: RankedLadder,
+        rules: TableRuleConfig,
+        players: [PlayerIdentity; 4],
+    ) -> Result<CreatedRankedMatch, Box<ProtocolErrorPayload>> {
+        let normalized_rules = validate_and_normalize_rules(
+            rules,
+            &self.inner.config.supported_variants,
+            self.inner.config.default_turn_timeout,
+        )?;
+        let turn_timeout = self
+            .inner
+            .config
+            .effective_turn_timeout(normalized_rules.turn_timeout_secs);
+        let disconnect_grace = self.inner.config.disconnect_grace;
+        let table_id = TableId::new(Uuid::new_v4().to_string())
+            .expect("UUID v4 string is always a valid TableId");
+        let mut rng = self.inner.rng_provider.next_rng();
+        let now_ms = current_unix_time_ms();
+
+        let (assignments, deliveries, schedule_turn, schedule_graces, spawn_ai, completed_round) = {
+            let mut reg = self.lock_registry();
+            for player in &players {
+                if self.is_account_in_active_table(&mut reg, &player.account_id) {
+                    return Err(Box::new(ProtocolErrorPayload::from_code(
+                        ErrorCode::AlreadyInTable,
+                    )));
+                }
+            }
+
+            let seated: [RankedSeatInit; 4] = players.map(|player| {
+                let connection = reg.live_connections.get(&player.account_id).cloned();
+                RankedSeatInit { player, connection }
+            });
+
+            let (mut session, outcome) = TableSession::new_ranked_and_start(
+                table_id.clone(),
+                ladder,
+                normalized_rules,
+                seated,
+                &mut rng,
+                turn_timeout,
+                disconnect_grace,
+                now_ms,
+            )?;
+
+            let spawn_ai = if outcome.start_ai_driver && !session.ai_driver_active {
+                session.ai_driver_active = true;
+                true
+            } else {
+                false
+            };
+            let completed = if outcome.round_finished {
+                session.take_completed_round_data()
+            } else {
+                None
+            };
+
+            let account_ids: Vec<AccountId> = outcome
+                .assignments
+                .iter()
+                .map(|a| a.account_id.clone())
+                .collect();
+            reg.tables
+                .insert(table_id.clone(), Arc::new(Mutex::new(session)));
+            for account_id in account_ids {
+                reg.account_tables.insert(account_id, table_id.clone());
+            }
+
+            (
+                outcome.assignments,
+                outcome.deliveries,
+                outcome.schedule_turn_timeout,
+                outcome.schedule_graces,
+                spawn_ai,
+                completed,
+            )
+        };
+
+        dispatch_all(deliveries);
+
+        if let Some(completed) = completed_round {
+            self.spawn_completed_round_evaluation(completed);
+        }
+        if let Some((turn_seq, timeout)) = schedule_turn {
+            self.arm_turn_timeout(table_id.clone(), turn_seq, timeout);
+        }
+        for (seat, generation) in schedule_graces {
+            self.arm_grace_timer(table_id.clone(), seat, generation, disconnect_grace);
+        }
+        if spawn_ai {
+            self.spawn_ai_driver(table_id.clone());
+        }
+
+        Ok(CreatedRankedMatch {
+            table_id,
+            ladder,
+            assignments,
+        })
     }
 
     /// Allocates a globally unique [`ConnectionId`] for a newly accepted WebSocket session.
@@ -835,6 +1029,40 @@ impl MatchManager {
     }
 
     async fn process_completed_round(&self, completed: CompletedRoundData) {
+        if completed.table_kind == TableKind::Ranked
+            && let Some(ladder) = completed.ranked_ladder
+            && let Some(ranked_store) = self.inner.ranked_store.as_ref()
+        {
+            match record_completed_ranked_round(
+                ranked_store.as_ref(),
+                ladder,
+                &completed.table_id,
+                completed.started_at,
+                Utc::now(),
+                &completed.round,
+                &completed.ranked_seats,
+            )
+            .await
+            {
+                Ok(updates) => {
+                    debug!(
+                        table_id = %completed.table_id,
+                        ladder = %ladder,
+                        updated_players = updates.len(),
+                        "persisted ranked match result and updated OpenSkill ratings"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        table_id = %completed.table_id,
+                        ladder = %ladder,
+                        error = %err,
+                        "failed persisting ranked match result and OpenSkill ratings"
+                    );
+                }
+            }
+        }
+
         if completed.human_seats.is_empty() {
             return;
         }
