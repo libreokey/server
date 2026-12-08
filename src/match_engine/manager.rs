@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::achievements::{AchievementService, DEFAULT_ACTIVE_WINDOW_DAYS};
 use crate::auth::AuthStore;
+use crate::collusion::{CollusionStore, extract_pair_events};
 use crate::config::ServerConfig;
 use crate::match_engine::session::{
     ActiveConnection, CompletedRoundData, HashedTablePassword, OutboundDelivery,
@@ -69,6 +70,7 @@ struct MatchManagerInner {
     achievements: Arc<AchievementService>,
     ranked_store: Option<Arc<dyn RankedStore>>,
     auth_store: Option<Arc<dyn AuthStore>>,
+    collusion_store: Option<Arc<dyn CollusionStore>>,
     next_conn_id: AtomicU64,
     registry: Mutex<RegistryState>,
 }
@@ -155,6 +157,24 @@ impl MatchManager {
         Self::with_rng_achievements_and_ranked(config, rng_provider, achievements, None)
     }
 
+    /// Creates a production [`MatchManager`] backed by [`OsCsprngProvider`], an explicit
+    /// [`AchievementService`], a [`RankedStore`], and a [`CollusionStore`] for background
+    /// collusion graph telemetry persistence on non-friend completed rounds.
+    pub fn with_achievements_ranked_and_collusion(
+        config: MatchManagerConfig,
+        achievements: Arc<AchievementService>,
+        ranked_store: Arc<dyn RankedStore>,
+        collusion_store: Arc<dyn CollusionStore>,
+    ) -> Self {
+        Self::with_rng_achievements_ranked_and_collusion(
+            config,
+            Arc::new(OsCsprngProvider),
+            achievements,
+            Some(ranked_store),
+            Some(collusion_store),
+        )
+    }
+
     /// Creates a [`MatchManager`] with explicit [`MatchRngProvider`], [`AchievementService`],
     /// and optional [`RankedStore`] seams.
     pub fn with_rng_achievements_and_ranked(
@@ -163,10 +183,36 @@ impl MatchManager {
         achievements: Arc<AchievementService>,
         ranked_store: Option<Arc<dyn RankedStore>>,
     ) -> Self {
-        Self::with_all_seams(config, rng_provider, achievements, ranked_store, None)
+        Self::with_all_seams_and_collusion(
+            config,
+            rng_provider,
+            achievements,
+            ranked_store,
+            None,
+            None,
+        )
     }
 
-    /// Creates a [`MatchManager`] with all persistence seams attached, including [`AuthStore`] so
+    /// Creates a [`MatchManager`] with explicit [`MatchRngProvider`], [`AchievementService`],
+    /// optional [`RankedStore`], and optional [`CollusionStore`] seams.
+    pub fn with_rng_achievements_ranked_and_collusion(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
+        ranked_store: Option<Arc<dyn RankedStore>>,
+        collusion_store: Option<Arc<dyn CollusionStore>>,
+    ) -> Self {
+        Self::with_all_seams_and_collusion(
+            config,
+            rng_provider,
+            achievements,
+            ranked_store,
+            None,
+            collusion_store,
+        )
+    }
+
+    /// Creates a [`MatchManager`] with persistence seams attached, including [`AuthStore`] so
     /// completed clean unranked (`PublicCasual`) matches automatically increment
     /// `accounts.clean_training_matches`.
     pub fn with_all_seams(
@@ -176,6 +222,26 @@ impl MatchManager {
         ranked_store: Option<Arc<dyn RankedStore>>,
         auth_store: Option<Arc<dyn AuthStore>>,
     ) -> Self {
+        Self::with_all_seams_and_collusion(
+            config,
+            rng_provider,
+            achievements,
+            ranked_store,
+            auth_store,
+            None,
+        )
+    }
+
+    /// Creates a [`MatchManager`] with every persistence seam attached (`RankedStore`,
+    /// `AuthStore`, and `CollusionStore`).
+    pub fn with_all_seams_and_collusion(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
+        ranked_store: Option<Arc<dyn RankedStore>>,
+        auth_store: Option<Arc<dyn AuthStore>>,
+        collusion_store: Option<Arc<dyn CollusionStore>>,
+    ) -> Self {
         Self {
             inner: Arc::new(MatchManagerInner {
                 config,
@@ -183,6 +249,7 @@ impl MatchManager {
                 achievements,
                 ranked_store,
                 auth_store,
+                collusion_store,
                 next_conn_id: AtomicU64::new(1),
                 registry: Mutex::new(RegistryState::default()),
             }),
@@ -202,6 +269,11 @@ impl MatchManager {
     /// Returns the attached [`RankedStore`], if configured.
     pub fn ranked_store(&self) -> Option<&Arc<dyn RankedStore>> {
         self.inner.ranked_store.as_ref()
+    }
+
+    /// Returns the attached [`CollusionStore`], if configured.
+    pub fn collusion_store(&self) -> Option<&Arc<dyn CollusionStore>> {
+        self.inner.collusion_store.as_ref()
     }
 
     /// Registers an authenticated account's live WebSocket session so newly popped ranked matches
@@ -1048,6 +1120,8 @@ impl MatchManager {
     }
 
     async fn process_completed_round(&self, completed: CompletedRoundData) {
+        let finished_at = Utc::now();
+
         if completed.table_kind == TableKind::Ranked
             && let Some(ladder) = completed.ranked_ladder
             && let Some(ranked_store) = self.inner.ranked_store.as_ref()
@@ -1057,7 +1131,7 @@ impl MatchManager {
                 ladder,
                 &completed.table_id,
                 completed.started_at,
-                Utc::now(),
+                finished_at,
                 &completed.round,
                 &completed.ranked_seats,
             )
@@ -1077,6 +1151,26 @@ impl MatchManager {
                         ladder = %ladder,
                         error = %err,
                         "failed persisting ranked match result and OpenSkill ratings"
+                    );
+                }
+            }
+        }
+
+        if let Some(collusion_store) = self.inner.collusion_store.as_ref() {
+            let events = extract_pair_events(&completed, Uuid::new_v4(), finished_at);
+            if !events.is_empty() {
+                if let Err(err) = collusion_store.record_pair_events(&events).await {
+                    warn!(
+                        table_id = %completed.table_id,
+                        event_count = events.len(),
+                        error = %err,
+                        "failed persisting collusion graph pair telemetry"
+                    );
+                } else {
+                    debug!(
+                        table_id = %completed.table_id,
+                        event_count = events.len(),
+                        "persisted collusion graph pair telemetry"
                     );
                 }
             }

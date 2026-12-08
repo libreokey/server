@@ -18,6 +18,9 @@
 //! - [`ranked`]: Pure game-point OpenSkill Plackett-Luce rating engine, 4 independent ranked
 //!   ladders (Klasik/101 × Solo/Partnership with solo+duo queuing), skill-proximity matchmaking
 //!   with widening windows and pluggable policy guards, and rolling 7/30/365-day leaderboards
+//! - [`collusion`]: PostgreSQL + Rust `petgraph` background collusion graph analysis (co-seating,
+//!   `işler taş` / discard feeding, one-sided loss transfer, and ring cluster detection) with
+//!   automatic matchmaking pair separation and config-driven weights/thresholds
 //! - [`app`]: Shared [`app::AppState`], health/readiness probes, and Axum HTTP/WebSocket router
 //! - [`ws`]: Authoritative WebSocket session handler speaking `libreokey-protocol` JSON envelopes
 //! - [`tls`]: Direct `rustls` TLS termination, reverse-proxy TCP listener, and graceful shutdown
@@ -26,6 +29,7 @@ pub mod achievements;
 pub mod anti_cheat;
 pub mod app;
 pub mod auth;
+pub mod collusion;
 pub mod config;
 pub mod db;
 pub mod match_engine;

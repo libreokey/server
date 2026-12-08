@@ -122,4 +122,35 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn embedded_migrations_define_collusion_graph_schema_and_indexes() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 2)
+            .expect("0002_collusion_graph.sql must be embedded as version 2");
+        assert_eq!(migration.description.as_ref(), "collusion graph");
+
+        let sql = migration.sql.as_ref();
+        for required_table in [
+            "CREATE TABLE collusion_pair_events",
+            "CREATE TABLE collusion_separated_pairs",
+        ] {
+            assert!(
+                sql.contains(required_table),
+                "collusion migration must define `{required_table}`"
+            );
+        }
+
+        for required_index in [
+            "idx_collusion_pair_events_played_at",
+            "idx_collusion_pair_events_pair",
+            "idx_collusion_separated_pairs_expires_at",
+        ] {
+            assert!(
+                sql.contains(required_index),
+                "collusion migration must define index `{required_index}`"
+            );
+        }
+    }
 }
