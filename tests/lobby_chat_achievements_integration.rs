@@ -56,8 +56,10 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    async fn spawn(match_config: MatchManagerConfig, seed: Option<u64>) -> Self {
+    async fn spawn(mut match_config: MatchManagerConfig, seed: Option<u64>) -> Self {
+        match_config.enforce_same_network_block = false;
         let mut config = ServerConfig::default();
+        config.matchmaking.enforce_same_network_ranked_block = false;
         config.auth.pow_difficulty = 0;
         config.auth.register_rate_limit_per_hour = 200;
 

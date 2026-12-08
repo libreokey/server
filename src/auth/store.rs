@@ -202,6 +202,20 @@ pub trait AuthStore: Send + Sync {
         &self,
         cutoff: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<u64, AuthStoreError>>;
+
+    /// Increments `accounts.clean_training_matches` by `delta` and returns the updated total.
+    fn increment_clean_training_matches(
+        &self,
+        account_id: Uuid,
+        delta: u32,
+    ) -> BoxFuture<'_, Result<u32, AuthStoreError>>;
+
+    /// Finds the most recent non-revoked, non-expired session owned by `account_id` at `now`.
+    fn find_latest_valid_session_for_account(
+        &self,
+        account_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<SessionRecord>, AuthStoreError>>;
 }
 
 /// Parameterized SQL statements executed by [`PostgresAuthStore`].
@@ -355,6 +369,31 @@ pub(crate) mod sql {
     pub const PURGE_INACTIVE_ACCOUNTS: &str = r#"
         DELETE FROM accounts
         WHERE last_active_at < $1
+    "#;
+
+    pub const INCREMENT_CLEAN_TRAINING_MATCHES: &str = r#"
+        UPDATE accounts
+        SET clean_training_matches = clean_training_matches + $2
+        WHERE id = $1
+        RETURNING clean_training_matches
+    "#;
+
+    pub const SELECT_LATEST_VALID_SESSION_FOR_ACCOUNT: &str = r#"
+        SELECT
+            id,
+            account_id,
+            token_hash,
+            device_fingerprint_hash,
+            host(last_ip) AS last_ip,
+            expires_at,
+            revoked_at,
+            created_at
+        FROM sessions
+        WHERE account_id = $1
+          AND revoked_at IS NULL
+          AND expires_at > $2
+        ORDER BY created_at DESC
+        LIMIT 1
     "#;
 }
 
@@ -633,6 +672,40 @@ impl AuthStore for PostgresAuthStore {
             Ok(result.rows_affected())
         })
     }
+
+    fn increment_clean_training_matches(
+        &self,
+        account_id: Uuid,
+        delta: u32,
+    ) -> BoxFuture<'_, Result<u32, AuthStoreError>> {
+        Box::pin(async move {
+            let delta_i32 = i32::try_from(delta).unwrap_or(i32::MAX);
+            let updated = sqlx::query_scalar::<_, i32>(sql::INCREMENT_CLEAN_TRAINING_MATCHES)
+                .bind(account_id)
+                .bind(delta_i32)
+                .fetch_optional(self.db.pool())
+                .await?;
+            let Some(total) = updated else {
+                return Err(AuthStoreError::AccountNotFound);
+            };
+            Ok(u32::try_from(total).unwrap_or(0))
+        })
+    }
+
+    fn find_latest_valid_session_for_account(
+        &self,
+        account_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<SessionRecord>, AuthStoreError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, SessionRow>(sql::SELECT_LATEST_VALID_SESSION_FOR_ACCOUNT)
+                .bind(account_id)
+                .bind(now)
+                .fetch_optional(self.db.pool())
+                .await?;
+            Ok(row.map(Into::into))
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -670,6 +743,20 @@ impl InMemoryAuthStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.sessions_by_token_hash.len()
+    }
+
+    /// Overrides `clean_training_matches` for `account_id` (helper for tests and admin seeding).
+    pub fn set_clean_training_matches(&self, account_id: Uuid, count: u32) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(account) = guard.accounts_by_id.get_mut(&account_id) {
+            account.clean_training_matches = i32::try_from(count).unwrap_or(i32::MAX);
+            true
+        } else {
+            false
+        }
     }
 
     /// Overrides `last_active_at` for `account_id` to simulate aged/inactive accounts in tests.
@@ -947,6 +1034,48 @@ impl AuthStore for InMemoryAuthStore {
             Ok(count)
         })
     }
+
+    fn increment_clean_training_matches(
+        &self,
+        account_id: Uuid,
+        delta: u32,
+    ) -> BoxFuture<'_, Result<u32, AuthStoreError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(account) = guard.accounts_by_id.get_mut(&account_id) else {
+                return Err(AuthStoreError::AccountNotFound);
+            };
+            let current = u32::try_from(account.clean_training_matches).unwrap_or(0);
+            let next = current.saturating_add(delta);
+            account.clean_training_matches = i32::try_from(next).unwrap_or(i32::MAX);
+            Ok(next)
+        })
+    }
+
+    fn find_latest_valid_session_for_account(
+        &self,
+        account_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<SessionRecord>, AuthStoreError>> {
+        Box::pin(async move {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest = guard
+                .sessions_by_token_hash
+                .values()
+                .filter(|s| {
+                    s.account_id == account_id && s.revoked_at.is_none() && s.expires_at > now
+                })
+                .max_by_key(|s| s.created_at)
+                .cloned();
+            Ok(latest)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -971,6 +1100,7 @@ mod tests {
             sql::UPDATE_PASSWORD_AND_RECOVERY,
             sql::TOUCH_ACCOUNT_ACTIVITY,
             sql::PURGE_INACTIVE_ACCOUNTS,
+            sql::INCREMENT_CLEAN_TRAINING_MATCHES,
         ] {
             assert!(
                 query.contains("accounts"),
@@ -987,6 +1117,7 @@ mod tests {
             sql::SELECT_VALID_SESSION,
             sql::REVOKE_SESSION,
             sql::REVOKE_ALL_ACCOUNT_SESSIONS,
+            sql::SELECT_LATEST_VALID_SESSION_FOR_ACCOUNT,
         ] {
             assert!(
                 query.contains("sessions"),
@@ -1004,6 +1135,7 @@ mod tests {
             "last_ip",
             "expires_at",
             "revoked_at",
+            "clean_training_matches",
         ] {
             assert!(
                 initial_sql.contains(col),

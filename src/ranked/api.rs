@@ -9,7 +9,7 @@
 //! - `POST /api/v1/ranked/queue/leave`
 //! - `GET /api/v1/ranked/queue/status`
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -22,14 +22,16 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use libreokey_achievements::{RarestBadgeSelection, select_rarest_online_badge};
 use libreokey_core::Seat;
-use libreokey_protocol::{AccountId, ReconnectToken, TableId};
+use libreokey_protocol::{AccountId, ProtocolErrorPayload, ReconnectToken, TableId};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::achievements::AchievementService;
+use crate::anti_cheat::{TrainingEligibility, build_default_ranked_guard};
 use crate::app::{AppState, resolve_client_ip};
 use crate::auth::{AccountRecord, AuthService, BearerAuthError, SessionRecord};
+use crate::config::MatchmakingSection;
 use crate::match_engine::MatchManager;
 use crate::ranked::ladder::RankedLadder;
 use crate::ranked::leaderboard::{
@@ -39,7 +41,7 @@ use crate::ranked::leaderboard::{
 use crate::ranked::openskill::SkillRating;
 use crate::ranked::queue::{
     MatchmakingGuard, MatchmakingWindowConfig, QueueEntry, QueuedPlayer, RankedQueue,
-    RankedQueueError, ShadowQueuePoolGuard,
+    RankedQueueError,
 };
 use crate::ranked::store::{RankedStore, RankedStoreError};
 
@@ -48,8 +50,20 @@ use crate::ranked::store::{RankedStore, RankedStoreError};
 pub struct RankedApiErrorBody {
     /// Stable machine-readable error code (snake_case).
     pub error: String,
-    /// Human-readable error message.
+    /// Human-readable error message (localized fallback for protocol errors).
     pub message: String,
+    /// Optional client localization key (e.g. `"error.ranked.same_network_restricted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i18n_key: Option<String>,
+    /// Optional Turkish human-friendly fallback text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_tr: Option<String>,
+    /// Optional English human-friendly fallback text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_en: Option<String>,
+    /// Optional structured interpolation metadata (e.g. `remaining_matches`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, String>,
 }
 
 /// Typed HTTP error returned by [`RankedService`] and Axum handlers.
@@ -57,10 +71,8 @@ pub struct RankedApiErrorBody {
 pub struct RankedApiError {
     /// HTTP status code.
     pub status: StatusCode,
-    /// Stable machine-readable error code.
-    pub code: String,
-    /// Human-readable description.
-    pub message: String,
+    /// Boxed structured JSON error body (keeps `Result<_, RankedApiError>` compact on the stack).
+    pub body: Box<RankedApiErrorBody>,
 }
 
 impl RankedApiError {
@@ -68,8 +80,29 @@ impl RankedApiError {
     pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             status,
-            code: code.into(),
-            message: message.into(),
+            body: Box::new(RankedApiErrorBody {
+                error: code.into(),
+                message: message.into(),
+                i18n_key: None,
+                fallback_tr: None,
+                fallback_en: None,
+                details: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Creates a localized [`RankedApiError`] from a [`ProtocolErrorPayload`].
+    pub fn from_protocol(status: StatusCode, payload: ProtocolErrorPayload) -> Self {
+        Self {
+            status,
+            body: Box::new(RankedApiErrorBody {
+                error: payload.code.as_str().to_owned(),
+                message: payload.fallback_tr.clone(),
+                i18n_key: Some(payload.i18n_key),
+                fallback_tr: Some(payload.fallback_tr),
+                fallback_en: Some(payload.fallback_en),
+                details: payload.details,
+            }),
         }
     }
 
@@ -122,21 +155,35 @@ impl From<RankedQueueError> for RankedApiError {
             RankedQueueError::GuardRejected { code, reason } => {
                 Self::new(StatusCode::FORBIDDEN, code, reason)
             }
+            RankedQueueError::ProtocolRejected(payload) => {
+                Self::from_protocol(StatusCode::FORBIDDEN, *payload)
+            }
         }
     }
 }
 
 impl IntoResponse for RankedApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(RankedApiErrorBody {
-                error: self.code,
-                message: self.message,
-            }),
-        )
-            .into_response()
+        (self.status, Json(*self.body)).into_response()
     }
+}
+
+/// JSON response for `GET /api/v1/ranked/eligibility` exposing an account's new-account
+/// training-tier progress and same-network ranked policy status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankedEligibilityResponse {
+    /// Authenticated account UUID.
+    pub account_id: Uuid,
+    /// Clean unranked/training matches completed so far.
+    pub clean_training_matches: u32,
+    /// Clean unranked/training matches required by server configuration (default `10`).
+    pub training_matches_required: u32,
+    /// Remaining clean matches required before ranked matchmaking unlocks (`0` if unlocked).
+    pub remaining_matches: u32,
+    /// `true` once the account meets the training-tier requirement.
+    pub is_ranked_eligible: bool,
+    /// `true` if same-network (`/24` IPv4, `/64` IPv6) and same-device ranked restrictions are active.
+    pub enforce_same_network_ranked_block: bool,
 }
 
 /// Request JSON body for `POST /api/v1/ranked/queue/join`.
@@ -225,12 +272,13 @@ pub struct RankedService {
     matches: MatchManager,
     auth: Arc<AuthService>,
     achievements: Arc<AchievementService>,
-    turn_timeout_secs: u16,
+    matchmaking_config: MatchmakingSection,
     matched_assignments: Arc<Mutex<HashMap<Uuid, MatchedAssignment>>>,
 }
 
 impl RankedService {
-    /// Constructs a [`RankedService`] with default widening windows and [`ShadowQueuePoolGuard`].
+    /// Constructs a [`RankedService`] with default [`MatchmakingSection`] policies
+    /// ([`crate::ranked::ShadowQueuePoolGuard`] + [`crate::anti_cheat::TrainingAndNetworkGuard`]).
     pub fn new(
         store: Arc<dyn RankedStore>,
         matches: MatchManager,
@@ -238,16 +286,31 @@ impl RankedService {
         achievements: Arc<AchievementService>,
         turn_timeout_secs: u16,
     ) -> Self {
-        Self::with_queue(
+        let matchmaking = MatchmakingSection {
+            turn_timeout_secs,
+            ..MatchmakingSection::default()
+        };
+        Self::from_matchmaking_config(store, matches, auth, achievements, matchmaking)
+    }
+
+    /// Constructs a [`RankedService`] driven directly by [`MatchmakingSection`], wiring both
+    /// [`crate::ranked::ShadowQueuePoolGuard`] and [`crate::anti_cheat::TrainingAndNetworkGuard`].
+    pub fn from_matchmaking_config(
+        store: Arc<dyn RankedStore>,
+        matches: MatchManager,
+        auth: Arc<AuthService>,
+        achievements: Arc<AchievementService>,
+        matchmaking_config: MatchmakingSection,
+    ) -> Self {
+        let guard = build_default_ranked_guard(&matchmaking_config);
+        let queue = Arc::new(RankedQueue::new(MatchmakingWindowConfig::default(), guard));
+        Self::with_queue_and_config(
             store,
-            Arc::new(RankedQueue::new(
-                MatchmakingWindowConfig::default(),
-                Arc::new(ShadowQueuePoolGuard),
-            )),
+            queue,
             matches,
             auth,
             achievements,
-            turn_timeout_secs,
+            matchmaking_config,
         )
     }
 
@@ -261,13 +324,36 @@ impl RankedService {
         achievements: Arc<AchievementService>,
         turn_timeout_secs: u16,
     ) -> Self {
+        let matchmaking_config = MatchmakingSection {
+            turn_timeout_secs,
+            ..MatchmakingSection::default()
+        };
+        Self::with_queue_and_config(
+            store,
+            queue,
+            matches,
+            auth,
+            achievements,
+            matchmaking_config,
+        )
+    }
+
+    /// Constructs a [`RankedService`] with an explicit [`RankedQueue`] and [`MatchmakingSection`].
+    pub fn with_queue_and_config(
+        store: Arc<dyn RankedStore>,
+        queue: Arc<RankedQueue>,
+        matches: MatchManager,
+        auth: Arc<AuthService>,
+        achievements: Arc<AchievementService>,
+        matchmaking_config: MatchmakingSection,
+    ) -> Self {
         Self {
             store,
             queue,
             matches,
             auth,
             achievements,
-            turn_timeout_secs,
+            matchmaking_config,
             matched_assignments: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -467,9 +553,19 @@ impl RankedService {
                 ));
             }
 
-            let partner_fp = partner_account.device_fingerprint_hash.clone();
+            let partner_session = self
+                .auth
+                .store()
+                .find_latest_valid_session_for_account(partner_account.id, now)
+                .await
+                .ok()
+                .flatten();
+            let partner_ip = partner_session.as_ref().and_then(|s| s.last_ip);
+            let partner_fp = partner_session
+                .map(|s| s.device_fingerprint_hash)
+                .or_else(|| partner_account.device_fingerprint_hash.clone());
             let partner_player = self
-                .build_queued_player(&partner_account, req.ladder, None, partner_fp)
+                .build_queued_player(&partner_account, req.ladder, partner_ip, partner_fp)
                 .await?;
 
             QueueEntry::duo(primary_player, partner_player, now)
@@ -487,7 +583,9 @@ impl RankedService {
 
         match self.queue.enqueue_and_try_match(req.ladder, entry, now)? {
             Ok(popped) => {
-                let rules = popped.ladder.to_table_rules(self.turn_timeout_secs);
+                let rules = popped
+                    .ladder
+                    .to_table_rules(self.matchmaking_config.turn_timeout_secs);
                 let players = [
                     popped.seats[0].to_player_identity(),
                     popped.seats[1].to_player_identity(),
@@ -564,6 +662,25 @@ impl RankedService {
             status: "left".to_owned(),
             removed: removed_ladder.is_some(),
             ladder: removed_ladder,
+        }
+    }
+
+    /// Evaluates `account`'s training-tier ranked eligibility against server configuration.
+    pub fn ranked_eligibility(&self, account: &AccountRecord) -> RankedEligibilityResponse {
+        let completed = u32::try_from(account.clean_training_matches).unwrap_or(0);
+        let eval = TrainingEligibility::evaluate(
+            completed,
+            self.matchmaking_config.training_matches_required,
+        );
+        RankedEligibilityResponse {
+            account_id: account.id,
+            clean_training_matches: eval.clean_training_matches,
+            training_matches_required: eval.training_matches_required,
+            remaining_matches: eval.remaining_matches,
+            is_ranked_eligible: eval.is_ranked_eligible,
+            enforce_same_network_ranked_block: self
+                .matchmaking_config
+                .enforce_same_network_ranked_block,
         }
     }
 
@@ -649,6 +766,7 @@ pub fn ranked_router() -> Router<AppState> {
             "/api/v1/ranked/ratings/{account_id}",
             get(get_ratings_handler),
         )
+        .route("/api/v1/ranked/eligibility", get(eligibility_handler))
         .route("/api/v1/ranked/queue/join", post(join_queue_handler))
         .route("/api/v1/ranked/queue/leave", post(leave_queue_handler))
         .route("/api/v1/ranked/queue/status", get(queue_status_handler))
@@ -709,6 +827,14 @@ async fn leave_queue_handler(
 ) -> Result<Json<QueueLeaveResponse>, RankedApiError> {
     let (account, _session) = authenticate_request(&state, &headers).await?;
     Ok(Json(state.ranked().leave_queue(account.id)))
+}
+
+async fn eligibility_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RankedEligibilityResponse>, RankedApiError> {
+    let (account, _session) = authenticate_request(&state, &headers).await?;
+    Ok(Json(state.ranked().ranked_eligibility(&account)))
 }
 
 async fn queue_status_handler(

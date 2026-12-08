@@ -36,6 +36,10 @@ pub struct CompletedRankedSeat {
     pub username: Option<String>,
     /// `true` strictly for permanent AI bot seats (always `false` for human-owned seats).
     pub is_permanent_ai: bool,
+    /// Optional `/24` IPv4 or `/64` IPv6 network CIDR recorded for anti-collusion auditing.
+    pub ip_prefix: Option<String>,
+    /// Optional hashed device fingerprint recorded for anti-collusion auditing.
+    pub device_fingerprint_hash: Option<String>,
 }
 
 /// Computed pure game points and win status for a single seat in a completed round.
@@ -328,8 +332,8 @@ pub async fn record_completed_ranked_round(
             account_id: account_uuid,
             username: seat_info.and_then(|s| s.username.clone()),
             is_ai: seat_info.is_none_or(|s| s.is_permanent_ai),
-            ip_prefix: None,
-            device_fingerprint_hash: None,
+            ip_prefix: seat_info.and_then(|s| s.ip_prefix.clone()),
+            device_fingerprint_hash: seat_info.and_then(|s| s.device_fingerprint_hash.clone()),
             score_delta: perf.score_delta,
             won: perf.won,
         });

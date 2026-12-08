@@ -35,6 +35,10 @@ use tokio::task::AbortHandle;
 use tracing::warn;
 
 use crate::achievements::CompletedRoundSnapshot;
+use crate::anti_cheat::{
+    NetworkIdentity, detect_group_conflict, detect_incoming_conflict,
+    table_kind_enforces_network_guard,
+};
 use crate::auth::constant_time_eq;
 use crate::match_engine::{
     ConnectionId, MatchRng, PlayerIdentity, SeatSender, deadline_ms_after, parse_ai_difficulty,
@@ -233,6 +237,8 @@ pub enum SeatSlot {
         muted_seats: BTreeSet<Seat>,
         /// Monotonic instant of this player's last accepted quick-chat broadcast.
         last_quick_chat_at: Option<Instant>,
+        /// Normalized `/24` IPv4 / `/64` IPv6 prefix and hashed device fingerprint.
+        network_identity: NetworkIdentity,
     },
     /// Seat is permanently filled by a server-side AI bot (not reclaimable by a human).
     AiBot {
@@ -572,6 +578,8 @@ impl TableSession {
         let reconnect_token = generate_reconnect_token();
         let host_account_id = creator.account_id.clone();
 
+        let creator_network =
+            NetworkIdentity::from_parts(creator.client_ip, creator.device_fingerprint_hash);
         let seats = [
             SeatSlot::Human {
                 account_id: creator.account_id,
@@ -583,6 +591,7 @@ impl TableSession {
                 grace_generation: 0,
                 muted_seats: BTreeSet::new(),
                 last_quick_chat_at: None,
+                network_identity: creator_network,
             },
             SeatSlot::Empty,
             SeatSlot::Empty,
@@ -633,11 +642,35 @@ impl TableSession {
         ladder: RankedLadder,
         rules: TableRuleConfig,
         seated: [RankedSeatInit; 4],
+        enforce_same_network_block: bool,
         rng: &mut MatchRng,
         turn_timeout: Duration,
         disconnect_grace: Duration,
         now_ms: u64,
     ) -> Result<(Self, RankedStartOutcome), Box<ProtocolErrorPayload>> {
+        if enforce_same_network_block {
+            let identities = [
+                NetworkIdentity::from_parts(
+                    seated[0].player.client_ip,
+                    seated[0].player.device_fingerprint_hash.clone(),
+                ),
+                NetworkIdentity::from_parts(
+                    seated[1].player.client_ip,
+                    seated[1].player.device_fingerprint_hash.clone(),
+                ),
+                NetworkIdentity::from_parts(
+                    seated[2].player.client_ip,
+                    seated[2].player.device_fingerprint_hash.clone(),
+                ),
+                NetworkIdentity::from_parts(
+                    seated[3].player.client_ip,
+                    seated[3].player.device_fingerprint_hash.clone(),
+                ),
+            ];
+            if let Some(conflict) = detect_group_conflict(&identities) {
+                return Err(Box::new(conflict.to_protocol_error()));
+            }
+        }
         let host_account_id = seated[0].player.account_id.clone();
         let mut schedule_graces = Vec::new();
         let mut assignments_vec = Vec::with_capacity(4);
@@ -669,6 +702,10 @@ impl TableSession {
                 }
             };
 
+            let network_identity = NetworkIdentity::from_parts(
+                init.player.client_ip,
+                init.player.device_fingerprint_hash,
+            );
             seat_slots_vec.push(SeatSlot::Human {
                 account_id,
                 username: init.player.username,
@@ -679,6 +716,7 @@ impl TableSession {
                 grace_generation,
                 muted_seats: BTreeSet::new(),
                 last_quick_chat_at: None,
+                network_identity,
             });
         }
 
@@ -861,6 +899,7 @@ impl TableSession {
                     account_id,
                     username,
                     status,
+                    network_identity,
                     ..
                 } => {
                     // Ranked ratings always include human owners even if AI temporarily took over.
@@ -869,6 +908,8 @@ impl TableSession {
                         account_id: Some(account_id.clone()),
                         username: Some(username.clone()),
                         is_permanent_ai: false,
+                        ip_prefix: network_identity.ip_prefix_cidr(),
+                        device_fingerprint_hash: network_identity.device_fingerprint_hash.clone(),
                     });
                     // Do not award server-verified achievements to seats controlled by AI takeover.
                     if matches!(status, HumanConnectionState::AiTakeover { .. }) {
@@ -886,6 +927,8 @@ impl TableSession {
                         account_id: None,
                         username: None,
                         is_permanent_ai: true,
+                        ip_prefix: None,
+                        device_fingerprint_hash: None,
                     });
                 }
                 SeatSlot::Empty => {}
@@ -954,10 +997,18 @@ impl TableSession {
     }
 
     /// Seats an authenticated player into the first empty seat of a waiting table.
+    ///
+    /// When `enforce_same_network_block` is `true` and this table is a public or ranked table
+    /// (`TableKind::PublicCasual` or `TableKind::Ranked`), players sharing a `/24` IPv4, `/64`
+    /// IPv6, or device fingerprint with an already-seated human are rejected with a human-friendly
+    /// error (`SameNetworkRankedRestricted` / `SameDeviceRankedRestricted`). Private
+    /// `TableKind::FriendTable` rooms bypass this check intentionally.
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &mut self,
         player: PlayerIdentity,
         password: Option<&str>,
+        enforce_same_network_block: bool,
         conn_id: ConnectionId,
         sender: SeatSender,
         request_id: Option<RequestId>,
@@ -984,6 +1035,20 @@ impl TableSession {
             )));
         }
 
+        let incoming_network =
+            NetworkIdentity::from_parts(player.client_ip, player.device_fingerprint_hash);
+        if enforce_same_network_block && table_kind_enforces_network_guard(self.kind) {
+            let existing = self.seats.iter().filter_map(|slot| match slot {
+                SeatSlot::Human {
+                    network_identity, ..
+                } => Some(network_identity),
+                _ => None,
+            });
+            if let Some(conflict) = detect_incoming_conflict(&incoming_network, existing) {
+                return Err(Box::new(conflict.to_protocol_error()));
+            }
+        }
+
         let Some(empty_seat) = Seat::ALL
             .into_iter()
             .find(|&seat| matches!(self.seats[seat.index()], SeatSlot::Empty))
@@ -1005,6 +1070,7 @@ impl TableSession {
             grace_generation: 0,
             muted_seats: BTreeSet::new(),
             last_quick_chat_at: None,
+            network_identity: incoming_network,
         };
 
         let snapshot = self.snapshot();

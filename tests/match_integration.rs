@@ -285,6 +285,7 @@ async fn classic_four_player_csprng_zero_leakage_and_move_validation_over_ws() {
     let manager = MatchManager::new(MatchManagerConfig {
         disconnect_grace: Duration::from_secs(30),
         ai_step_delay: Duration::ZERO,
+        enforce_same_network_block: false,
         ..MatchManagerConfig::default()
     });
     let harness = MatchHarness::spawn(manager).await;
@@ -574,6 +575,7 @@ async fn disconnect_grace_ai_takeover_and_seat_reclaim_lifecycle_over_ws() {
             disconnect_grace: Duration::from_millis(120),
             turn_timeout_override: None,
             ai_step_delay: Duration::from_millis(15),
+            enforce_same_network_block: false,
             ..MatchManagerConfig::default()
         },
         Arc::new(SeededRngProvider::new(2026)),
@@ -987,6 +989,7 @@ async fn classic_paired_and_okey101_modes_with_zero_leakage_ai_and_timeout_over_
         let manager = MatchManager::with_rng_provider(
             MatchManagerConfig {
                 ai_step_delay: Duration::from_millis(5),
+                enforce_same_network_block: false,
                 ..MatchManagerConfig::default()
             },
             Arc::new(SeededRngProvider::new(11)),
@@ -1038,6 +1041,7 @@ async fn classic_paired_and_okey101_modes_with_zero_leakage_ai_and_timeout_over_
         let manager = MatchManager::with_rng_provider(
             MatchManagerConfig {
                 ai_step_delay: Duration::from_millis(5),
+                enforce_same_network_block: false,
                 ..MatchManagerConfig::default()
             },
             Arc::new(SeededRngProvider::new(101)),
@@ -1208,6 +1212,7 @@ async fn classic_paired_and_okey101_modes_with_zero_leakage_ai_and_timeout_over_
             MatchManagerConfig {
                 turn_timeout_override: Some(Duration::from_millis(75)),
                 ai_step_delay: Duration::from_millis(5),
+                enforce_same_network_block: false,
                 ..MatchManagerConfig::default()
             },
             Arc::new(SeededRngProvider::new(404)),

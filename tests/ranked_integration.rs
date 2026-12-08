@@ -74,6 +74,8 @@ impl RankedTestHarness {
         let mut config = ServerConfig::default();
         config.auth.pow_difficulty = 0;
         config.auth.register_rate_limit_per_hour = 200;
+        config.matchmaking.training_matches_required = 0;
+        config.matchmaking.enforce_same_network_ranked_block = false;
 
         let auth_store = Arc::new(InMemoryAuthStore::new());
         let rate_limits =

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use libreokey_achievements::RarestBadgeSelection;
-use libreokey_protocol::AccountId;
+use libreokey_protocol::{AccountId, ProtocolErrorPayload};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -77,6 +77,18 @@ pub enum RankedQueueError {
         /// Human-readable reason explaining why entry was denied.
         reason: String,
     },
+    /// A configured [`MatchmakingGuard`] rejected the queue entry with a localized
+    /// [`ProtocolErrorPayload`] (e.g. `TrainingMatchesRequired`, `SameNetworkRankedRestricted`,
+    /// `SameDeviceRankedRestricted`).
+    #[error("matchmaking entry rejected with protocol error: {}", .0.code)]
+    ProtocolRejected(Box<ProtocolErrorPayload>),
+}
+
+impl RankedQueueError {
+    /// Wraps a localized [`ProtocolErrorPayload`] into [`RankedQueueError::ProtocolRejected`].
+    pub fn protocol_rejected(payload: ProtocolErrorPayload) -> Self {
+        Self::ProtocolRejected(Box::new(payload))
+    }
 }
 
 /// Player identity, skill estimate, and policy-guard metadata carried inside [`QueueEntry`].
@@ -127,6 +139,8 @@ impl QueuedPlayer {
                 .expect("UUID string is always a valid AccountId"),
             username: self.username.clone(),
             rarest_badge: self.rarest_badge.clone(),
+            client_ip: self.client_ip,
+            device_fingerprint_hash: self.device_fingerprint_hash.clone(),
         }
     }
 }
