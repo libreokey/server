@@ -18,12 +18,17 @@ use tracing::warn;
 use crate::achievements::{
     AchievementService, AchievementStore, InMemoryAchievementStore, PostgresAchievementStore,
 };
+use crate::anti_cheat::build_default_ranked_guard;
 use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
-use crate::config::{ServerConfig, TlsMode};
+use crate::collusion::{
+    CollusionSeparationGuard, CollusionStore, InMemoryCollusionStore, PostgresCollusionStore,
+};
+use crate::config::{MatchmakingSection, ServerConfig, TlsMode};
 use crate::db::DatabasePool;
 use crate::match_engine::{MatchManager, MatchManagerConfig, OsCsprngProvider};
 use crate::ranked::{
-    InMemoryRankedStore, PostgresRankedStore, RankedService, RankedStore, ranked_router,
+    CompositeGuard, InMemoryRankedStore, MatchmakingGuard, MatchmakingWindowConfig,
+    PostgresRankedStore, RankedQueue, RankedService, RankedStore, ranked_router,
 };
 use crate::ws::{self, SERVER_VERSION};
 
@@ -95,7 +100,32 @@ pub struct AppState {
     achievements: Arc<AchievementService>,
     matches: MatchManager,
     ranked: Arc<RankedService>,
+    collusion_store: Arc<dyn CollusionStore>,
+    collusion_guard: Arc<CollusionSeparationGuard>,
     active_connections: Arc<AtomicUsize>,
+}
+
+fn default_ranked_service(
+    ranked_store: Arc<dyn RankedStore>,
+    matches: MatchManager,
+    auth: Arc<AuthService>,
+    achievements: Arc<AchievementService>,
+    collusion_guard: &Arc<CollusionSeparationGuard>,
+    matchmaking_config: MatchmakingSection,
+) -> Arc<RankedService> {
+    let guard: Arc<dyn MatchmakingGuard> = Arc::new(CompositeGuard::new(vec![
+        build_default_ranked_guard(&matchmaking_config),
+        Arc::clone(collusion_guard) as Arc<dyn MatchmakingGuard>,
+    ]));
+    let queue = Arc::new(RankedQueue::new(MatchmakingWindowConfig::default(), guard));
+    Arc::new(RankedService::with_queue_and_config(
+        ranked_store,
+        queue,
+        matches,
+        auth,
+        achievements,
+        matchmaking_config,
+    ))
 }
 
 impl AppState {
@@ -111,20 +141,25 @@ impl AppState {
             config.auth.inactive_account_ttl_days,
         ));
         let ranked_store: Arc<dyn RankedStore> = Arc::new(PostgresRankedStore::new(db.clone()));
-        let matches = MatchManager::with_all_seams(
+        let collusion_store: Arc<dyn CollusionStore> =
+            Arc::new(PostgresCollusionStore::new(db.clone()));
+        let collusion_guard = Arc::new(CollusionSeparationGuard::new());
+        let matches = MatchManager::with_all_seams_and_collusion(
             MatchManagerConfig::from_server_config(&config),
             Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
             Some(Arc::clone(&ranked_store)),
             Some(Arc::clone(auth.store())),
+            Some(Arc::clone(&collusion_store)),
         );
-        let ranked = Arc::new(RankedService::from_matchmaking_config(
+        let ranked = default_ranked_service(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
+            &collusion_guard,
             config.matchmaking.clone(),
-        ));
+        );
         Self {
             config,
             db: Some(db),
@@ -133,12 +168,14 @@ impl AppState {
             achievements,
             matches,
             ranked,
+            collusion_store,
+            collusion_guard,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`])
-    /// using in-memory authentication, achievement, and ranked stores.
+    /// using in-memory authentication, achievement, ranked, and collusion stores.
     pub fn without_database(config: Arc<ServerConfig>) -> Self {
         Self::with_probe(
             config,
@@ -147,7 +184,7 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and in-memory authentication,
-    /// achievement, and ranked stores for testing.
+    /// achievement, ranked, and collusion stores for testing.
     pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
         let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryAuthStore::new());
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
@@ -155,8 +192,8 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`],
-    /// sharing in-memory [`AchievementService`] and [`RankedStore`] across HTTP/WS and
-    /// [`MatchManager`].
+    /// sharing in-memory [`AchievementService`], [`RankedStore`], and [`CollusionStore`] across
+    /// HTTP/WS and [`MatchManager`].
     pub fn with_auth(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -169,27 +206,41 @@ impl AppState {
             config.auth.inactive_account_ttl_days,
         ));
         let ranked_store: Arc<dyn RankedStore> = Arc::new(InMemoryRankedStore::new());
-        let matches = MatchManager::with_all_seams(
+        let collusion_store: Arc<dyn CollusionStore> = Arc::new(InMemoryCollusionStore::new());
+        let collusion_guard = Arc::new(CollusionSeparationGuard::new());
+        let matches = MatchManager::with_all_seams_and_collusion(
             MatchManagerConfig::from_server_config(&config),
             Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
             Some(Arc::clone(&ranked_store)),
             Some(Arc::clone(auth.store())),
+            Some(Arc::clone(&collusion_store)),
         );
-        let ranked = Arc::new(RankedService::from_matchmaking_config(
+        let ranked = default_ranked_service(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
+            &collusion_guard,
             config.matchmaking.clone(),
-        ));
-        Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
+        );
+        Self::with_collusion(
+            config,
+            db_probe,
+            auth,
+            achievements,
+            matches,
+            ranked,
+            collusion_store,
+            collusion_guard,
+        )
     }
 
     /// Constructs [`AppState`] with custom [`DatabaseProbe`], [`AuthService`], and
     /// [`MatchManager`] instances (useful for deterministic or fast-timer integration tests).
     ///
-    /// Automatically shares the [`AchievementService`] and [`RankedStore`] wired inside `matches`.
+    /// Automatically shares the [`AchievementService`], [`RankedStore`], and [`CollusionStore`]
+    /// wired inside `matches`.
     pub fn with_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -201,8 +252,8 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
-    /// [`AchievementService`], and [`MatchManager`] instances, reusing any [`RankedStore`]
-    /// attached to `matches` (or creating a fresh in-memory store).
+    /// [`AchievementService`], and [`MatchManager`] instances, reusing any [`RankedStore`] and
+    /// [`CollusionStore`] attached to `matches` (or creating fresh in-memory stores).
     pub fn with_all_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -214,14 +265,29 @@ impl AppState {
             .ranked_store()
             .cloned()
             .unwrap_or_else(|| Arc::new(InMemoryRankedStore::new()));
-        let ranked = Arc::new(RankedService::from_matchmaking_config(
+        let collusion_store = matches
+            .collusion_store()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(InMemoryCollusionStore::new()));
+        let collusion_guard = Arc::new(CollusionSeparationGuard::new());
+        let ranked = default_ranked_service(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
+            &collusion_guard,
             config.matchmaking.clone(),
-        ));
-        Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
+        );
+        Self::with_collusion(
+            config,
+            db_probe,
+            auth,
+            achievements,
+            matches,
+            ranked,
+            collusion_store,
+            collusion_guard,
+        )
     }
 
     /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
@@ -234,6 +300,36 @@ impl AppState {
         matches: MatchManager,
         ranked: Arc<RankedService>,
     ) -> Self {
+        let collusion_store = matches
+            .collusion_store()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(InMemoryCollusionStore::new()));
+        let collusion_guard = Arc::new(CollusionSeparationGuard::new());
+        Self::with_collusion(
+            config,
+            db_probe,
+            auth,
+            achievements,
+            matches,
+            ranked,
+            collusion_store,
+            collusion_guard,
+        )
+    }
+
+    /// Constructs [`AppState`] with explicit collusion persistence and matchmaking separation guard
+    /// instances alongside all core services.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_collusion(
+        config: Arc<ServerConfig>,
+        db_probe: Arc<dyn DatabaseProbe>,
+        auth: Arc<AuthService>,
+        achievements: Arc<AchievementService>,
+        matches: MatchManager,
+        ranked: Arc<RankedService>,
+        collusion_store: Arc<dyn CollusionStore>,
+        collusion_guard: Arc<CollusionSeparationGuard>,
+    ) -> Self {
         Self {
             config,
             db: None,
@@ -242,6 +338,8 @@ impl AppState {
             achievements,
             matches,
             ranked,
+            collusion_store,
+            collusion_guard,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -274,6 +372,16 @@ impl AppState {
     /// Returns a reference to the 4-ladder OpenSkill ranked matchmaking & leaderboard service.
     pub fn ranked(&self) -> &Arc<RankedService> {
         &self.ranked
+    }
+
+    /// Returns a reference to the collusion graph telemetry & separation store.
+    pub fn collusion_store(&self) -> &Arc<dyn CollusionStore> {
+        &self.collusion_store
+    }
+
+    /// Returns a reference to the live matchmaking [`CollusionSeparationGuard`].
+    pub fn collusion_guard(&self) -> &Arc<CollusionSeparationGuard> {
+        &self.collusion_guard
     }
 
     /// Returns the current number of active WebSocket connections.

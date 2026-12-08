@@ -59,9 +59,37 @@ training_matches_required = 10
 enforce_same_network_ranked_block = true
 
 [anti_cheat]
-# Normalized collusion risk threshold in (0.0, 1.0] triggering shadow-queue routing.
+# Normalized collusion risk threshold in (0.0, 1.0] triggering pair separation / shadow-queue routing.
 collusion_threshold = 0.85
 # Route suspected colluding accounts into an isolated shadow queue instead of public Ranked.
 shadow_queue_enabled = true
 # Consecutive clean matches required to recover full trust score.
 trust_recovery_clean_matches = 15
+
+[anti_cheat.collusion]
+# Enable background PostgreSQL + petgraph collusion graph analysis and automatic pair separation.
+enabled = true
+# Interval in seconds between periodic background graph analysis passes.
+analysis_interval_secs = 300
+# Sliding lookback window in days for pair telemetry events included in graph analysis.
+lookback_days = 30
+# Minimum shared non-friend matches before a pair is eligible for collusion separation.
+min_shared_matches = 5
+# Minimum directed discards from A -> B before computing feeding anomaly score.
+min_feeding_discards = 10
+# Co-seating ratio (shared matches / min(matches(A), matches(B))) saturating co-seating score at 1.0.
+co_seating_rate_threshold = 0.40
+# Weighted feeding ratio ((2 * isler_tas_fed + discard_pickups) / discards_to_target) saturating feeding score at 1.0.
+isler_tas_feed_rate_threshold = 0.25
+# Directional loss ratio (losses / decisive opposing matches) saturating one-sided loss score at 1.0 (baseline 0.50).
+one_sided_loss_rate_threshold = 0.80
+# Relative weight of repeated co-seating signal in composite collusion risk score.
+weight_co_seating = 0.35
+# Relative weight of unusual işler taş / discard feeding signal in composite collusion risk score.
+weight_isler_tas_feeding = 0.40
+# Relative weight of one-sided loss transfer signal in composite collusion risk score.
+weight_one_sided_loss = 0.25
+# Additional risk boost applied when petgraph detects a multi-account collusion ring (cluster >= 3).
+ring_cluster_boost = 0.10
+# Hours a detected pair remains automatically separated in matchmaking unless re-flagged.
+separation_ttl_hours = 168

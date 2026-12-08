@@ -61,7 +61,7 @@ pub struct ServerConfig {
     pub auth: AuthSection,
     /// Matchmaking timers, training-match gating, and same-network ranked protections.
     pub matchmaking: MatchmakingSection,
-    /// Anti-cheat collusion scoring and shadow-queue policy hooks.
+    /// Anti-cheat collusion scoring, graph analysis weights/thresholds, and shadow-queue policy.
     pub anti_cheat: AntiCheatSection,
 }
 
@@ -216,16 +216,75 @@ impl Default for MatchmakingSection {
     }
 }
 
+/// Tunable thresholds, weights, and scheduling for background `petgraph` collusion analysis
+/// (`[anti_cheat.collusion]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollusionConfig {
+    /// Enables periodic background collusion graph analysis and automatic matchmaking separation.
+    pub enabled: bool,
+    /// Interval in seconds between periodic background graph analysis sweeps.
+    pub analysis_interval_secs: u64,
+    /// Sliding lookback window in days for pair telemetry events analyzed in the graph.
+    pub lookback_days: u32,
+    /// Minimum shared non-friend matches required before a pair can be flagged for collusion.
+    pub min_shared_matches: u32,
+    /// Minimum directed discards from `A -> B` required before computing the feeding signal.
+    pub min_feeding_discards: u32,
+    /// Co-seating ratio (`shared_matches / min(matches(A), matches(B))`) saturating the
+    /// co-seating anomaly sub-score at `1.0`.
+    pub co_seating_rate_threshold: f64,
+    /// Weighted feeding ratio (`(2 * isler_tas_fed + discard_pickups) / discards_to_target`)
+    /// saturating the feeding anomaly sub-score at `1.0`.
+    pub isler_tas_feed_rate_threshold: f64,
+    /// Directional loss rate (`losses / decisive_opposing_matches`) above the `0.50` fair baseline
+    /// saturating the one-sided loss sub-score at `1.0`.
+    pub one_sided_loss_rate_threshold: f64,
+    /// Relative weight of repeated co-seating in the composite collusion risk score.
+    pub weight_co_seating: f64,
+    /// Relative weight of unusual `işler taş` / discard feeding in the composite risk score.
+    pub weight_isler_tas_feeding: f64,
+    /// Relative weight of one-sided loss transfer in the composite collusion risk score.
+    pub weight_one_sided_loss: f64,
+    /// Risk boost added when `petgraph` detects a multi-account ring cluster (`cluster_size >= 3`).
+    pub ring_cluster_boost: f64,
+    /// Hours a flagged pair remains automatically separated in matchmaking unless re-detected.
+    pub separation_ttl_hours: u32,
+}
+
+impl Default for CollusionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            analysis_interval_secs: 300,
+            lookback_days: 30,
+            min_shared_matches: 5,
+            min_feeding_discards: 10,
+            co_seating_rate_threshold: 0.40,
+            isler_tas_feed_rate_threshold: 0.25,
+            one_sided_loss_rate_threshold: 0.80,
+            weight_co_seating: 0.35,
+            weight_isler_tas_feeding: 0.40,
+            weight_one_sided_loss: 0.25,
+            ring_cluster_boost: 0.10,
+            separation_ttl_hours: 168,
+        }
+    }
+}
+
 /// Anti-cheat collusion detection and shadow-queue settings (`[anti_cheat]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AntiCheatSection {
-    /// Normalized collusion risk threshold (`(0.0, 1.0]`) triggering shadow-queue routing.
+    /// Normalized collusion risk threshold (`(0.0, 1.0]`) triggering separation / shadow-queue routing.
     pub collusion_threshold: f64,
     /// Enables isolated shadow-queue routing for accounts flagged for collusion/abuse.
     pub shadow_queue_enabled: bool,
     /// Consecutive clean matches required to recover full trust and leave shadow queue.
     pub trust_recovery_clean_matches: u32,
+    /// Background `petgraph` collusion graph thresholds, weights, and scheduling parameters.
+    #[serde(default)]
+    pub collusion: CollusionConfig,
 }
 
 impl Default for AntiCheatSection {
@@ -234,6 +293,7 @@ impl Default for AntiCheatSection {
             collusion_threshold: 0.85,
             shadow_queue_enabled: true,
             trust_recovery_clean_matches: 15,
+            collusion: CollusionConfig::default(),
         }
     }
 }
@@ -418,6 +478,93 @@ impl ServerConfig {
                 parse_env("LIBREOKEY_ANTI_CHEAT_TRUST_RECOVERY_CLEAN_MATCHES", &val)?;
         }
 
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_COLLUSION_ENABLED") {
+            self.anti_cheat.collusion.enabled =
+                parse_bool_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_ENABLED", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_ANALYSIS_INTERVAL_SECS",
+        ) {
+            self.anti_cheat.collusion.analysis_interval_secs = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ANALYSIS_INTERVAL_SECS",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_COLLUSION_LOOKBACK_DAYS") {
+            self.anti_cheat.collusion.lookback_days =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_LOOKBACK_DAYS", &val)?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_SHARED_MATCHES") {
+            self.anti_cheat.collusion.min_shared_matches =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_SHARED_MATCHES", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_FEEDING_DISCARDS",
+        ) {
+            self.anti_cheat.collusion.min_feeding_discards =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_FEEDING_DISCARDS", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_CO_SEATING_RATE_THRESHOLD",
+        ) {
+            self.anti_cheat.collusion.co_seating_rate_threshold = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_CO_SEATING_RATE_THRESHOLD",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_ISLER_TAS_FEED_RATE_THRESHOLD",
+        ) {
+            self.anti_cheat.collusion.isler_tas_feed_rate_threshold = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ISLER_TAS_FEED_RATE_THRESHOLD",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_ONE_SIDED_LOSS_RATE_THRESHOLD",
+        ) {
+            self.anti_cheat.collusion.one_sided_loss_rate_threshold = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ONE_SIDED_LOSS_RATE_THRESHOLD",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_CO_SEATING") {
+            self.anti_cheat.collusion.weight_co_seating =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_CO_SEATING", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ISLER_TAS_FEEDING",
+        ) {
+            self.anti_cheat.collusion.weight_isler_tas_feeding = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ISLER_TAS_FEEDING",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ONE_SIDED_LOSS",
+        ) {
+            self.anti_cheat.collusion.weight_one_sided_loss =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ONE_SIDED_LOSS", &val)?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_COLLUSION_RING_CLUSTER_BOOST") {
+            self.anti_cheat.collusion.ring_cluster_boost =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_RING_CLUSTER_BOOST", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_COLLUSION_SEPARATION_TTL_HOURS",
+        ) {
+            self.anti_cheat.collusion.separation_ttl_hours =
+                parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_SEPARATION_TTL_HOURS", &val)?;
+        }
+
         Ok(())
     }
 
@@ -558,8 +705,102 @@ impl ServerConfig {
             ));
         }
 
+        validate_collusion_config(&self.anti_cheat.collusion)?;
+
         Ok(())
     }
+}
+
+fn validate_collusion_config(cfg: &CollusionConfig) -> Result<(), ConfigError> {
+    if cfg.analysis_interval_secs == 0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.analysis_interval_secs must be greater than 0".to_owned(),
+        ));
+    }
+    if cfg.lookback_days == 0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.lookback_days must be greater than 0".to_owned(),
+        ));
+    }
+    if cfg.min_shared_matches == 0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.min_shared_matches must be greater than 0".to_owned(),
+        ));
+    }
+    if cfg.min_feeding_discards == 0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.min_feeding_discards must be greater than 0".to_owned(),
+        ));
+    }
+    if !cfg.co_seating_rate_threshold.is_finite()
+        || cfg.co_seating_rate_threshold <= 0.0
+        || cfg.co_seating_rate_threshold > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.co_seating_rate_threshold must be a finite number in (0.0, 1.0]"
+                .to_owned(),
+        ));
+    }
+    if !cfg.isler_tas_feed_rate_threshold.is_finite()
+        || cfg.isler_tas_feed_rate_threshold <= 0.0
+        || cfg.isler_tas_feed_rate_threshold > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.isler_tas_feed_rate_threshold must be a finite number in (0.0, 1.0]"
+                .to_owned(),
+        ));
+    }
+    if !cfg.one_sided_loss_rate_threshold.is_finite()
+        || cfg.one_sided_loss_rate_threshold <= 0.5
+        || cfg.one_sided_loss_rate_threshold > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.one_sided_loss_rate_threshold must be a finite number in (0.5, 1.0]"
+                .to_owned(),
+        ));
+    }
+    for (name, weight) in [
+        (
+            "anti_cheat.collusion.weight_co_seating",
+            cfg.weight_co_seating,
+        ),
+        (
+            "anti_cheat.collusion.weight_isler_tas_feeding",
+            cfg.weight_isler_tas_feeding,
+        ),
+        (
+            "anti_cheat.collusion.weight_one_sided_loss",
+            cfg.weight_one_sided_loss,
+        ),
+    ] {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "{name} must be a finite non-negative number"
+            )));
+        }
+    }
+    let weight_sum =
+        cfg.weight_co_seating + cfg.weight_isler_tas_feeding + cfg.weight_one_sided_loss;
+    if !weight_sum.is_finite() || weight_sum <= 0.0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion weights must sum to a positive finite value".to_owned(),
+        ));
+    }
+    if !cfg.ring_cluster_boost.is_finite()
+        || cfg.ring_cluster_boost < 0.0
+        || cfg.ring_cluster_boost > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.ring_cluster_boost must be a finite number in [0.0, 1.0]"
+                .to_owned(),
+        ));
+    }
+    if cfg.separation_ttl_hours == 0 {
+        return Err(ConfigError::Validation(
+            "anti_cheat.collusion.separation_ttl_hours must be greater than 0".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn default_supported_variants() -> Vec<VariantId> {
@@ -616,6 +857,9 @@ mod tests {
         assert_eq!(cfg.auth.inactive_account_ttl_days, 180);
         assert_eq!(cfg.matchmaking.training_matches_required, 10);
         assert!(cfg.matchmaking.enforce_same_network_ranked_block);
+        assert!(cfg.anti_cheat.collusion.enabled);
+        assert_eq!(cfg.anti_cheat.collusion.min_shared_matches, 5);
+        assert_eq!(cfg.anti_cheat.collusion.separation_ttl_hours, 168);
     }
 
     #[test]
@@ -627,6 +871,9 @@ mod tests {
             .expect("config.example.toml should pass strict validation");
         assert_eq!(cfg.auth.inactive_account_ttl_days, 180);
         assert_eq!(cfg.matchmaking.training_matches_required, 10);
+        assert!(cfg.anti_cheat.collusion.enabled);
+        assert_eq!(cfg.anti_cheat.collusion.analysis_interval_secs, 300);
+        assert_eq!(cfg.anti_cheat.collusion.lookback_days, 30);
     }
 
     #[test]
@@ -646,6 +893,10 @@ mod tests {
 
             [auth]
             inactive_account_ttl_days = 180
+
+            [anti_cheat.collusion]
+            min_shared_matches = 5
+            weight_co_seating = 0.35
             "#,
         )
         .expect("inline TOML should parse");
@@ -663,6 +914,37 @@ mod tests {
             ("LIBREOKEY_AUTH_INACTIVE_ACCOUNT_TTL_DAYS", "90"),
             ("LIBREOKEY_SUPPORTED_VARIANTS", "classic,okey101"),
             ("LIBREOKEY_ANTI_CHEAT_COLLUSION_THRESHOLD", "0.9"),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_ENABLED", "false"),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ANALYSIS_INTERVAL_SECS",
+                "120",
+            ),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_LOOKBACK_DAYS", "14"),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_SHARED_MATCHES", "8"),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_MIN_FEEDING_DISCARDS", "15"),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_CO_SEATING_RATE_THRESHOLD",
+                "0.55",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ISLER_TAS_FEED_RATE_THRESHOLD",
+                "0.30",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_ONE_SIDED_LOSS_RATE_THRESHOLD",
+                "0.85",
+            ),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_CO_SEATING", "0.20"),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ISLER_TAS_FEEDING",
+                "0.50",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_COLLUSION_WEIGHT_ONE_SIDED_LOSS",
+                "0.30",
+            ),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_RING_CLUSTER_BOOST", "0.15"),
+            ("LIBREOKEY_ANTI_CHEAT_COLLUSION_SEPARATION_TTL_HOURS", "72"),
         ]);
 
         cfg.apply_env_from(|k| env_map.get(k).map(|v| (*v).to_owned()))
@@ -686,6 +968,19 @@ mod tests {
         assert_eq!(cfg.auth.pow_difficulty, 20);
         assert_eq!(cfg.auth.inactive_account_ttl_days, 90);
         assert_eq!(cfg.anti_cheat.collusion_threshold, 0.9);
+        assert!(!cfg.anti_cheat.collusion.enabled);
+        assert_eq!(cfg.anti_cheat.collusion.analysis_interval_secs, 120);
+        assert_eq!(cfg.anti_cheat.collusion.lookback_days, 14);
+        assert_eq!(cfg.anti_cheat.collusion.min_shared_matches, 8);
+        assert_eq!(cfg.anti_cheat.collusion.min_feeding_discards, 15);
+        assert_eq!(cfg.anti_cheat.collusion.co_seating_rate_threshold, 0.55);
+        assert_eq!(cfg.anti_cheat.collusion.isler_tas_feed_rate_threshold, 0.30);
+        assert_eq!(cfg.anti_cheat.collusion.one_sided_loss_rate_threshold, 0.85);
+        assert_eq!(cfg.anti_cheat.collusion.weight_co_seating, 0.20);
+        assert_eq!(cfg.anti_cheat.collusion.weight_isler_tas_feeding, 0.50);
+        assert_eq!(cfg.anti_cheat.collusion.weight_one_sided_loss, 0.30);
+        assert_eq!(cfg.anti_cheat.collusion.ring_cluster_boost, 0.15);
+        assert_eq!(cfg.anti_cheat.collusion.separation_ttl_hours, 72);
     }
 
     #[test]
@@ -747,6 +1042,33 @@ mod tests {
         let mut cfg = ServerConfig::default();
         cfg.database.min_connections = 50;
         cfg.database.max_connections = 10;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_collusion_thresholds_and_weights() {
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.collusion.weight_co_seating = 0.0;
+        cfg.anti_cheat.collusion.weight_isler_tas_feeding = 0.0;
+        cfg.anti_cheat.collusion.weight_one_sided_loss = 0.0;
+        let err = cfg
+            .validate()
+            .expect_err("all-zero collusion weights must fail validation");
+        assert!(err.to_string().contains("weights"));
+
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.collusion.one_sided_loss_rate_threshold = 0.5;
+        let err = cfg
+            .validate()
+            .expect_err("one_sided_loss_rate_threshold <= 0.5 must fail validation");
+        assert!(err.to_string().contains("one_sided_loss_rate_threshold"));
+
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.collusion.min_shared_matches = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.collusion.ring_cluster_boost = 1.5;
         assert!(cfg.validate().is_err());
     }
 }

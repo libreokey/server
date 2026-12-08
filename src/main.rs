@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use libreokey_server::app::{AppState, build_router};
 use libreokey_server::auth::{DEFAULT_CLEANUP_INTERVAL, spawn_inactive_account_cleanup};
+use libreokey_server::collusion::spawn_collusion_analysis_worker;
 use libreokey_server::config::ServerConfig;
 use libreokey_server::db::DatabasePool;
 use libreokey_server::tls;
@@ -70,6 +71,20 @@ async fn main() -> ExitCode {
         },
     );
 
+    let collusion_handle = if config.anti_cheat.collusion.enabled {
+        let mut collusion_shutdown_rx = shutdown_rx.clone();
+        Some(spawn_collusion_analysis_worker(
+            Arc::clone(state.collusion_store()),
+            Arc::clone(state.collusion_guard()),
+            config.anti_cheat.clone(),
+            async move {
+                let _ = collusion_shutdown_rx.wait_for(|&stopped| stopped).await;
+            },
+        ))
+    } else {
+        None
+    };
+
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         tls::shutdown_signal().await;
@@ -85,6 +100,9 @@ async fn main() -> ExitCode {
 
     let _ = shutdown_tx.send(true);
     let _ = cleanup_handle.await;
+    if let Some(handle) = collusion_handle {
+        let _ = handle.await;
+    }
     db.close().await;
 
     match serve_result {
