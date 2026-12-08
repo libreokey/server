@@ -14,6 +14,7 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use crate::app::{AppState, ConnectionGuard};
+use crate::auth::hash_device_fingerprint;
 use crate::match_engine::{ConnectionId, MatchManager, PlayerIdentity, SeatSender};
 
 /// Current semantic server version reported in [`ServerHello`] and `/healthz`.
@@ -25,14 +26,21 @@ struct AuthenticatedSession {
     account_id: AccountId,
     account_uuid: Uuid,
     username: String,
+    device_fingerprint_hash: Option<String>,
 }
 
 impl AuthenticatedSession {
-    fn player_identity(&self, rarest_badge: Option<RarestBadgeSelection>) -> PlayerIdentity {
+    fn player_identity(
+        &self,
+        rarest_badge: Option<RarestBadgeSelection>,
+        client_ip: IpAddr,
+    ) -> PlayerIdentity {
         PlayerIdentity {
             account_id: self.account_id.clone(),
             username: self.username.clone(),
             rarest_badge,
+            client_ip: Some(client_ip),
+            device_fingerprint_hash: self.device_fingerprint_hash.clone(),
         }
     }
 }
@@ -60,12 +68,18 @@ impl SessionContext {
         }
     }
 
-    fn set_authenticated(&mut self, account_id: AccountId, username: String) -> Option<Uuid> {
+    fn set_authenticated(
+        &mut self,
+        account_id: AccountId,
+        username: String,
+        device_fingerprint_hash: Option<String>,
+    ) -> Option<Uuid> {
         if let Ok(account_uuid) = Uuid::parse_str(account_id.as_str()) {
             self.authenticated = Some(AuthenticatedSession {
                 account_id,
                 account_uuid,
                 username,
+                device_fingerprint_hash,
             });
             Some(account_uuid)
         } else {
@@ -283,11 +297,13 @@ async fn handle_text_frame(
             let _ = outbound_tx.send(ServerEnvelope::reply(request_id, pong));
         }
         ClientMessage::RegisterAccount(req) => {
+            let device_fp_hash = Some(hash_device_fingerprint(req.device_fingerprint.trim()));
             let reply = match state.auth().register_account(req, ctx.client_ip).await {
                 Ok(registered) => {
                     if let Some(account_uuid) = ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
+                        device_fp_hash,
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                     }
@@ -300,11 +316,13 @@ async fn handle_text_frame(
             let _ = outbound_tx.send(reply);
         }
         ClientMessage::LoginAccount(req) => {
+            let device_fp_hash = Some(hash_device_fingerprint(req.device_fingerprint.trim()));
             let reply = match state.auth().login_account(req, ctx.client_ip).await {
                 Ok(mut authenticated) => {
                     if let Some(account_uuid) = ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
+                        device_fp_hash,
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                         authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
@@ -318,11 +336,13 @@ async fn handle_text_frame(
             let _ = outbound_tx.send(reply);
         }
         ClientMessage::RecoverAccount(req) => {
+            let device_fp_hash = Some(hash_device_fingerprint(req.device_fingerprint.trim()));
             let reply = match state.auth().recover_account(req, ctx.client_ip).await {
                 Ok(registered) => {
                     if let Some(account_uuid) = ctx.set_authenticated(
                         registered.account_id.clone(),
                         registered.username.clone(),
+                        device_fp_hash,
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                     }
@@ -335,11 +355,13 @@ async fn handle_text_frame(
             let _ = outbound_tx.send(reply);
         }
         ClientMessage::ResumeSession(req) => {
+            let device_fp_hash = Some(hash_device_fingerprint(req.device_fingerprint.trim()));
             let reply = match state.auth().resume_session(req, ctx.client_ip).await {
                 Ok(mut authenticated) => {
                     if let Some(account_uuid) = ctx.set_authenticated(
                         authenticated.account_id.clone(),
                         authenticated.username.clone(),
+                        device_fp_hash,
                     ) {
                         state.achievements().touch_active_account(account_uuid);
                         authenticated.rarest_badge = fetch_rarest_badge(state, account_uuid).await;
@@ -368,7 +390,7 @@ async fn handle_text_frame(
             };
             let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
             state.matches().create_table(
-                session.player_identity(rarest_badge),
+                session.player_identity(rarest_badge, ctx.client_ip),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,
@@ -382,7 +404,7 @@ async fn handle_text_frame(
             };
             let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
             state.matches().join_table(
-                session.player_identity(rarest_badge),
+                session.player_identity(rarest_badge, ctx.client_ip),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,
@@ -396,7 +418,7 @@ async fn handle_text_frame(
             };
             let rarest_badge = fetch_rarest_badge(state, session.account_uuid).await;
             state.matches().join_by_room_code(
-                session.player_identity(rarest_badge),
+                session.player_identity(rarest_badge, ctx.client_ip),
                 ctx.conn_id,
                 outbound_tx.clone(),
                 req,

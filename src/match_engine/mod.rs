@@ -16,6 +16,7 @@
 pub mod manager;
 pub mod session;
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,21 +58,38 @@ pub struct PlayerIdentity {
     pub username: String,
     /// Player's rarest server-verified online achievement badge, if any.
     pub rarest_badge: Option<RarestBadgeSelection>,
+    /// Observed client IP address (masked to `/24` IPv4 or `/64` IPv6 for anti-collusion seating).
+    pub client_ip: Option<IpAddr>,
+    /// Hashed client device fingerprint for same-device seating checks on public/ranked tables.
+    pub device_fingerprint_hash: Option<String>,
 }
 
 impl PlayerIdentity {
-    /// Creates a [`PlayerIdentity`] with no rarest badge attached.
+    /// Creates a [`PlayerIdentity`] with no rarest badge or network identity attached.
     pub fn new(account_id: AccountId, username: impl Into<String>) -> Self {
         Self {
             account_id,
             username: username.into(),
             rarest_badge: None,
+            client_ip: None,
+            device_fingerprint_hash: None,
         }
     }
 
     /// Attaches a computed rarest online achievement badge to this identity.
     pub fn with_rarest_badge(mut self, badge: Option<RarestBadgeSelection>) -> Self {
         self.rarest_badge = badge;
+        self
+    }
+
+    /// Attaches client IP and hashed device fingerprint metadata for anti-collusion seating checks.
+    pub fn with_network_identity(
+        mut self,
+        client_ip: Option<IpAddr>,
+        device_fingerprint_hash: Option<String>,
+    ) -> Self {
+        self.client_ip = client_ip;
+        self.device_fingerprint_hash = device_fingerprint_hash;
         self
     }
 }
@@ -165,6 +183,9 @@ pub struct MatchManagerConfig {
     pub ai_step_delay: Duration,
     /// Per-player anti-spam cooldown enforced between quick-chat broadcasts.
     pub quick_chat_cooldown: Duration,
+    /// Prevents players sharing the same `/24` IPv4, `/64` IPv6, or device fingerprint from
+    /// sitting together at `PublicCasual` and `Ranked` tables (always bypassed on `FriendTable`).
+    pub enforce_same_network_block: bool,
 }
 
 impl MatchManagerConfig {
@@ -179,6 +200,7 @@ impl MatchManagerConfig {
             disconnect_grace: Duration::from_secs(config.matchmaking.disconnect_grace_secs),
             ai_step_delay: DEFAULT_AI_STEP_DELAY,
             quick_chat_cooldown: Duration::from_millis(DEFAULT_QUICK_CHAT_COOLDOWN_MS),
+            enforce_same_network_block: config.matchmaking.enforce_same_network_ranked_block,
         }
     }
 

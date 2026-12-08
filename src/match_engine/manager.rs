@@ -22,6 +22,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::achievements::{AchievementService, DEFAULT_ACTIVE_WINDOW_DAYS};
+use crate::auth::AuthStore;
 use crate::config::ServerConfig;
 use crate::match_engine::session::{
     ActiveConnection, CompletedRoundData, HashedTablePassword, OutboundDelivery,
@@ -67,6 +68,7 @@ struct MatchManagerInner {
     rng_provider: Arc<dyn MatchRngProvider>,
     achievements: Arc<AchievementService>,
     ranked_store: Option<Arc<dyn RankedStore>>,
+    auth_store: Option<Arc<dyn AuthStore>>,
     next_conn_id: AtomicU64,
     registry: Mutex<RegistryState>,
 }
@@ -161,12 +163,26 @@ impl MatchManager {
         achievements: Arc<AchievementService>,
         ranked_store: Option<Arc<dyn RankedStore>>,
     ) -> Self {
+        Self::with_all_seams(config, rng_provider, achievements, ranked_store, None)
+    }
+
+    /// Creates a [`MatchManager`] with all persistence seams attached, including [`AuthStore`] so
+    /// completed clean unranked (`PublicCasual`) matches automatically increment
+    /// `accounts.clean_training_matches`.
+    pub fn with_all_seams(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
+        ranked_store: Option<Arc<dyn RankedStore>>,
+        auth_store: Option<Arc<dyn AuthStore>>,
+    ) -> Self {
         Self {
             inner: Arc::new(MatchManagerInner {
                 config,
                 rng_provider,
                 achievements,
                 ranked_store,
+                auth_store,
                 next_conn_id: AtomicU64::new(1),
                 registry: Mutex::new(RegistryState::default()),
             }),
@@ -272,6 +288,7 @@ impl MatchManager {
                 ladder,
                 normalized_rules,
                 seated,
+                self.inner.config.enforce_same_network_block,
                 &mut rng,
                 turn_timeout,
                 disconnect_grace,
@@ -499,6 +516,7 @@ impl MatchManager {
             match session.join(
                 player,
                 req.password.as_deref(),
+                self.inner.config.enforce_same_network_block,
                 conn_id,
                 sender.clone(),
                 request_id,
@@ -570,6 +588,7 @@ impl MatchManager {
             match session.join(
                 player,
                 req.password.as_deref(),
+                self.inner.config.enforce_same_network_block,
                 conn_id,
                 sender.clone(),
                 request_id,
@@ -1065,6 +1084,36 @@ impl MatchManager {
 
         if completed.human_seats.is_empty() {
             return;
+        }
+
+        if completed.table_kind == TableKind::PublicCasual
+            && let Some(auth_store) = self.inner.auth_store.as_ref()
+        {
+            for participant in &completed.human_seats {
+                if let Ok(account_uuid) = Uuid::parse_str(participant.account_id.as_str()) {
+                    match auth_store
+                        .increment_clean_training_matches(account_uuid, 1)
+                        .await
+                    {
+                        Ok(total) => {
+                            debug!(
+                                table_id = %completed.table_id,
+                                account_id = %account_uuid,
+                                clean_training_matches = total,
+                                "incremented clean training match count after PublicCasual round"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                table_id = %completed.table_id,
+                                account_id = %account_uuid,
+                                error = %err,
+                                "failed incrementing clean_training_matches"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let participants: Vec<(Seat, AccountId)> = completed

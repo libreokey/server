@@ -21,7 +21,7 @@ use crate::achievements::{
 use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
 use crate::config::{ServerConfig, TlsMode};
 use crate::db::DatabasePool;
-use crate::match_engine::{MatchManager, MatchManagerConfig};
+use crate::match_engine::{MatchManager, MatchManagerConfig, OsCsprngProvider};
 use crate::ranked::{
     InMemoryRankedStore, PostgresRankedStore, RankedService, RankedStore, ranked_router,
 };
@@ -111,17 +111,19 @@ impl AppState {
             config.auth.inactive_account_ttl_days,
         ));
         let ranked_store: Arc<dyn RankedStore> = Arc::new(PostgresRankedStore::new(db.clone()));
-        let matches = MatchManager::with_achievements_and_ranked(
+        let matches = MatchManager::with_all_seams(
             MatchManagerConfig::from_server_config(&config),
+            Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
-            Arc::clone(&ranked_store),
+            Some(Arc::clone(&ranked_store)),
+            Some(Arc::clone(auth.store())),
         );
-        let ranked = Arc::new(RankedService::new(
+        let ranked = Arc::new(RankedService::from_matchmaking_config(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
-            config.matchmaking.turn_timeout_secs,
+            config.matchmaking.clone(),
         ));
         Self {
             config,
@@ -167,17 +169,19 @@ impl AppState {
             config.auth.inactive_account_ttl_days,
         ));
         let ranked_store: Arc<dyn RankedStore> = Arc::new(InMemoryRankedStore::new());
-        let matches = MatchManager::with_achievements_and_ranked(
+        let matches = MatchManager::with_all_seams(
             MatchManagerConfig::from_server_config(&config),
+            Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
-            Arc::clone(&ranked_store),
+            Some(Arc::clone(&ranked_store)),
+            Some(Arc::clone(auth.store())),
         );
-        let ranked = Arc::new(RankedService::new(
+        let ranked = Arc::new(RankedService::from_matchmaking_config(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
-            config.matchmaking.turn_timeout_secs,
+            config.matchmaking.clone(),
         ));
         Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
     }
@@ -210,12 +214,12 @@ impl AppState {
             .ranked_store()
             .cloned()
             .unwrap_or_else(|| Arc::new(InMemoryRankedStore::new()));
-        let ranked = Arc::new(RankedService::new(
+        let ranked = Arc::new(RankedService::from_matchmaking_config(
             ranked_store,
             matches.clone(),
             Arc::clone(&auth),
             Arc::clone(&achievements),
-            config.matchmaking.turn_timeout_secs,
+            config.matchmaking.clone(),
         ));
         Self::with_ranked(config, db_probe, auth, achievements, matches, ranked)
     }

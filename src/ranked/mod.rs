@@ -29,7 +29,7 @@ pub mod store;
 
 pub use api::{
     LeaderboardQueryParams, QueueJoinRequest, QueueLeaveResponse, QueueStateResponse,
-    RankedApiError, RankedApiErrorBody, RankedService, ranked_router,
+    RankedApiError, RankedApiErrorBody, RankedEligibilityResponse, RankedService, ranked_router,
 };
 pub use ladder::{ParseRankedLadderError, RankedLadder};
 pub use leaderboard::{
