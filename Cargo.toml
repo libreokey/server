@@ -28,6 +28,7 @@ libreokey-ai = { git = "https://github.com/libreokey/core.git", branch = "main" 
 libreokey-classic = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-core = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-protocol = { git = "https://github.com/libreokey/core.git", branch = "main" }
+libreokey-telemetry = { git = "https://github.com/libreokey/core.git", branch = "main" }
 libreokey-view = { git = "https://github.com/libreokey/core.git", branch = "main" }
 
 argon2 = { version = "0.5", features = ["std"] }

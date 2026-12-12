@@ -17,8 +17,9 @@
 //! - [`guard`]: [`CollusionSeparationGuard`] implementing
 //!   [`crate::ranked::MatchmakingGuard`] so detected pairs are automatically routed into
 //!   separate matchmaking pools/tables and blocked from pre-made Duo pairing.
-//! - [`worker`]: Periodic background Tokio worker ([`spawn_collusion_analysis_worker`]) and
-//!   deterministic single-pass runner ([`run_collusion_analysis_once`]).
+//! - [`worker`]: Periodic background Tokio worker ([`spawn_collusion_analysis_worker`] /
+//!   [`spawn_collusion_analysis_worker_with_shadow_queue`]) and deterministic single-pass runners
+//!   ([`run_collusion_analysis_once`] / [`run_collusion_analysis_with_shadow_queue`]).
 
 pub mod extractor;
 pub mod graph;
@@ -36,7 +37,10 @@ pub use guard::{COLLUSION_SEPARATED_ERROR_CODE, CollusionSeparationGuard};
 pub use store::{
     CollusionStore, CollusionStoreError, InMemoryCollusionStore, PostgresCollusionStore,
 };
-pub use worker::{run_collusion_analysis_once, spawn_collusion_analysis_worker};
+pub use worker::{
+    run_collusion_analysis_once, run_collusion_analysis_with_shadow_queue,
+    spawn_collusion_analysis_worker, spawn_collusion_analysis_worker_with_shadow_queue,
+};
 
 /// Canonical unordered pair of two distinct account UUIDs (`account_a < account_b`).
 ///

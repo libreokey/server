@@ -8,9 +8,10 @@
 //!   username conflict suggestions, device-bound sessions, and inactive account cleanup
 //! - [`achievements`]: Server-verified online achievement persistence, active-player unlock
 //!   prevalence calculation, and rarest online achievement badge selection
-//! - [`anti_cheat`]: New-account training-tier gating (10 clean unranked matches) and same-network
+//! - [`anti_cheat`]: New-account training-tier gating (10 clean unranked matches), same-network
 //!   (`/24` IPv4 / `/64` IPv6) / same-device ranked & public seating restrictions (bypassed on
-//!   friend tables)
+//!   friend tables), bot/anomaly detection via `libreokey-telemetry`, server CSPRNG health checks,
+//!   silent Shadow Queue isolation, and automatic clean-play trust recovery
 //! - [`match_engine`]: Authoritative Klasik & 101 Okey match manager, public table browser,
 //!   collision-checked `OKY-XXXX` friend tables, quick chat with cooldown/mute, CSPRNG tile
 //!   dealing, zero-information-leakage `PlayerView`/event fan-out, turn timeouts, disconnect grace

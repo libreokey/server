@@ -61,9 +61,9 @@ enforce_same_network_ranked_block = true
 [anti_cheat]
 # Normalized collusion risk threshold in (0.0, 1.0] triggering pair separation / shadow-queue routing.
 collusion_threshold = 0.85
-# Route suspected colluding accounts into an isolated shadow queue instead of public Ranked.
+# Route suspected bots/colluders silently into an isolated shadow queue instead of banning them.
 shadow_queue_enabled = true
-# Consecutive clean matches required to recover full trust score.
+# Consecutive clean online matches required to recover trust and leave the shadow queue.
 trust_recovery_clean_matches = 15
 
 [anti_cheat.collusion]
@@ -93,3 +93,55 @@ weight_one_sided_loss = 0.25
 ring_cluster_boost = 0.10
 # Hours a detected pair remains automatically separated in matchmaking unless re-flagged.
 separation_ttl_hours = 168
+
+[anti_cheat.anomaly]
+# Enable server-side bot/anomaly detection and self-healing Shadow Queue trust transitions.
+enabled = true
+# Minimum move timing samples in a telemetry window before evaluating timing variance.
+min_timing_samples = 8
+# Move think-time standard deviation (ms) below which timing is flagged as robotic.
+min_timing_stddev_ms = 45.0
+# Fraction of sub-threshold fast moves (< 250ms) triggering timing anomaly detection.
+max_fast_move_ratio = 0.65
+# Continuous play duration in hours triggering an automated marathon-session anomaly.
+continuous_play_max_hours = 24
+# Inactivity break in minutes that resets the continuous play session window.
+continuous_play_break_mins = 30
+# Minimum desktop pointer strokes before evaluating mouse linearity/curvature anomalies.
+min_desktop_strokes = 6
+# Mean straightness ratio threshold (`0.0..=1.0`) indicative of synthetic linear trajectories.
+desktop_straightness_threshold = 0.985
+# Minimum curvature Shannon entropy (bits) expected from natural human pointer movement.
+desktop_min_curvature_entropy = 0.25
+# Maximum speed coefficient of variation indicative of constant-velocity bot motion.
+desktop_max_velocity_cv = 0.08
+# Zero-jitter stroke ratio threshold (`0.0..=1.0`) indicative of synthetic cursor paths.
+desktop_zero_jitter_threshold = 0.80
+# Minimum mobile taps before evaluating touch spatial/temporal entropy anomalies.
+min_mobile_taps = 8
+# Minimum 2D spatial Shannon entropy (bits) expected from human thumb touches.
+mobile_min_spatial_entropy = 0.50
+# Maximum quantized exact-coordinate repeat ratio (`0.0..=1.0`) before flagging autoclickers.
+mobile_max_exact_repeat_ratio = 0.75
+# Minimum inter-tap interval standard deviation (ms) expected from human touch cadence.
+mobile_min_inter_tap_stddev_ms = 25.0
+# Minimum completed non-friend matches before evaluating win-rate anomalies.
+win_rate_min_matches = 20
+# Win-rate threshold (`0.5..=1.0`) triggering statistical win-rate anomaly detection.
+win_rate_anomaly_threshold = 0.85
+# Minimum wins required before evaluating suspiciously fast round-finish averages.
+fast_finish_min_wins = 8
+# Maximum average winning turns threshold triggering fast-finish anomaly detection.
+fast_finish_max_avg_turns = 4.0
+# Sliding window size (dealt rounds) for server CSPRNG uniformity chi-square health monitoring.
+rng_health_window_deals = 100
+# Pearson chi-square critical value for 4 tile colors (df = 3, p < 0.001 ~ 16.27).
+rng_color_chi_square_critical = 16.27
+# Pearson chi-square critical value for 13 tile numbers (df = 12, p < 0.001 ~ 32.91).
+rng_number_chi_square_critical = 32.91
+# Normalized trust score (`0.0..=1.0`) at or below which an account silently enters Shadow Queue.
+shadow_queue_enter_trust = 0.40
+# Normalized trust score (`0.0..=1.0`) required alongside clean matches to exit Shadow Queue.
+shadow_queue_exit_trust = 0.75
+# Normalized trust score recovered per clean online match (`0.0..=1.0`).
+clean_match_trust_gain = 0.05

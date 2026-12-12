@@ -1,6 +1,7 @@
 //! Periodic background worker running PostgreSQL + `petgraph` collusion graph analysis and
-//! refreshing [`CollusionSeparationGuard`].
+//! refreshing [`CollusionSeparationGuard`] (and optionally notifying [`ShadowQueueService`]).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,9 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
+use crate::anti_cheat::ShadowQueueService;
 use crate::collusion::graph::{CollusionAnalysisReport, analyze_collusion_graph};
 use crate::collusion::guard::CollusionSeparationGuard;
 use crate::collusion::store::{CollusionStore, CollusionStoreError};
@@ -22,6 +25,19 @@ use crate::config::AntiCheatSection;
 pub async fn run_collusion_analysis_once(
     store: &dyn CollusionStore,
     guard: &CollusionSeparationGuard,
+    anti_cheat: &AntiCheatSection,
+    now: DateTime<Utc>,
+) -> Result<CollusionAnalysisReport, CollusionStoreError> {
+    run_collusion_analysis_with_shadow_queue(store, guard, None, anti_cheat, now).await
+}
+
+/// Executes a single collusion graph analysis sweep at `now` and optionally forwards severe
+/// collusion flags to [`ShadowQueueService`] so colluding accounts can also be silently routed
+/// into the Shadow Queue when `anti_cheat.shadow_queue_enabled` is true.
+pub async fn run_collusion_analysis_with_shadow_queue(
+    store: &dyn CollusionStore,
+    guard: &CollusionSeparationGuard,
+    shadow_queue: Option<&ShadowQueueService>,
     anti_cheat: &AntiCheatSection,
     now: DateTime<Utc>,
 ) -> Result<CollusionAnalysisReport, CollusionStoreError> {
@@ -46,6 +62,35 @@ pub async fn run_collusion_analysis_once(
     let active = store.list_active_separations(now).await?;
     let active_count = active.len();
     guard.refresh_separations(active, now);
+
+    if let Some(sq) = shadow_queue
+        && anti_cheat.shadow_queue_enabled
+        && !report.flagged_pairs.is_empty()
+    {
+        let mut worst_per_account: HashMap<Uuid, (f64, u32)> = HashMap::new();
+        for flagged in &report.flagged_pairs {
+            for account_id in [flagged.pair.account_a, flagged.pair.account_b] {
+                let entry = worst_per_account
+                    .entry(account_id)
+                    .or_insert((flagged.risk_score, flagged.shared_matches));
+                if flagged.risk_score > entry.0 {
+                    *entry = (flagged.risk_score, flagged.shared_matches);
+                }
+            }
+        }
+        for (account_id, (risk_score, shared_matches)) in worst_per_account {
+            if let Err(err) = sq
+                .apply_collusion_flag(account_id, risk_score, shared_matches, now)
+                .await
+            {
+                debug!(
+                    account_id = %account_id,
+                    error = %err,
+                    "skipped Shadow Queue collusion trust update for account"
+                );
+            }
+        }
+    }
 
     if !report.flagged_pairs.is_empty() {
         info!(
@@ -86,11 +131,48 @@ where
     spawn_collusion_analysis_worker_with_interval(store, guard, anti_cheat, interval, shutdown)
 }
 
+/// Spawns the periodic background collusion graph analysis worker with an attached
+/// [`ShadowQueueService`] so flagged colluders also update account trust and Shadow Queue state.
+pub fn spawn_collusion_analysis_worker_with_shadow_queue<F>(
+    store: Arc<dyn CollusionStore>,
+    guard: Arc<CollusionSeparationGuard>,
+    shadow_queue: Arc<ShadowQueueService>,
+    anti_cheat: AntiCheatSection,
+    shutdown: F,
+) -> JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let interval = Duration::from_secs(anti_cheat.collusion.analysis_interval_secs.max(1));
+    spawn_collusion_analysis_worker_inner(
+        store,
+        guard,
+        Some(shadow_queue),
+        anti_cheat,
+        interval,
+        shutdown,
+    )
+}
+
 /// Variant of [`spawn_collusion_analysis_worker`] accepting an explicit [`Duration`] interval
 /// (useful for fast deterministic unit and integration tests).
 pub fn spawn_collusion_analysis_worker_with_interval<F>(
     store: Arc<dyn CollusionStore>,
     guard: Arc<CollusionSeparationGuard>,
+    anti_cheat: AntiCheatSection,
+    interval: Duration,
+    shutdown: F,
+) -> JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_collusion_analysis_worker_inner(store, guard, None, anti_cheat, interval, shutdown)
+}
+
+fn spawn_collusion_analysis_worker_inner<F>(
+    store: Arc<dyn CollusionStore>,
+    guard: Arc<CollusionSeparationGuard>,
+    shadow_queue: Option<Arc<ShadowQueueService>>,
     anti_cheat: AntiCheatSection,
     interval: Duration,
     shutdown: F,
@@ -116,9 +198,10 @@ where
                     break;
                 }
                 _ = ticker.tick() => {
-                    if let Err(err) = run_collusion_analysis_once(
+                    if let Err(err) = run_collusion_analysis_with_shadow_queue(
                         store.as_ref(),
                         guard.as_ref(),
+                        shadow_queue.as_deref(),
                         &anti_cheat,
                         Utc::now(),
                     ).await {

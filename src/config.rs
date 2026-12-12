@@ -61,7 +61,7 @@ pub struct ServerConfig {
     pub auth: AuthSection,
     /// Matchmaking timers, training-match gating, and same-network ranked protections.
     pub matchmaking: MatchmakingSection,
-    /// Anti-cheat collusion scoring, graph analysis weights/thresholds, and shadow-queue policy.
+    /// Anti-cheat collusion scoring, bot/anomaly detection, and self-healing shadow-queue policy.
     pub anti_cheat: AntiCheatSection,
 }
 
@@ -272,19 +272,111 @@ impl Default for CollusionConfig {
     }
 }
 
-/// Anti-cheat collusion detection and shadow-queue settings (`[anti_cheat]`).
+/// Tunable thresholds for server-side bot/anomaly detection and self-healing Shadow Queue
+/// trust transitions (`[anti_cheat.anomaly]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotAnomalyConfig {
+    /// Enables bot/anomaly telemetry evaluation, RNG health checks, and trust-score transitions.
+    pub enabled: bool,
+    /// Minimum move timing samples in a telemetry batch before evaluating timing variance.
+    pub min_timing_samples: u32,
+    /// Think-time standard deviation (ms) strictly below which timing is flagged as robotic.
+    pub min_timing_stddev_ms: f64,
+    /// Ratio of sub-threshold fast moves (`< 250ms`) triggering timing anomaly detection.
+    pub max_fast_move_ratio: f64,
+    /// Continuous active play hours triggering a marathon automation anomaly.
+    pub continuous_play_max_hours: u32,
+    /// Idle gap in minutes that cleanly resets the continuous play session streak.
+    pub continuous_play_break_mins: u32,
+    /// Minimum desktop pointer strokes before evaluating mouse linearity/curvature anomalies.
+    pub min_desktop_strokes: u32,
+    /// Mean straightness ratio threshold (`0.0..=1.0`) indicative of synthetic linear motion.
+    pub desktop_straightness_threshold: f64,
+    /// Minimum curvature Shannon entropy (bits) expected from natural human pointer motion.
+    pub desktop_min_curvature_entropy: f64,
+    /// Maximum velocity coefficient of variation indicative of constant-speed macro motion.
+    pub desktop_max_velocity_cv: f64,
+    /// Zero-jitter stroke fraction (`0.0..=1.0`) indicative of synthetic cursor trajectories.
+    pub desktop_zero_jitter_threshold: f64,
+    /// Minimum mobile taps before evaluating touch spatial/temporal entropy anomalies.
+    pub min_mobile_taps: u32,
+    /// Minimum 2D spatial Shannon entropy (bits) expected from human thumb touches.
+    pub mobile_min_spatial_entropy: f64,
+    /// Maximum quantized exact-coordinate repeat ratio (`0.0..=1.0`) before flagging autoclickers.
+    pub mobile_max_exact_repeat_ratio: f64,
+    /// Minimum inter-tap interval standard deviation (ms) expected from human touch cadence.
+    pub mobile_min_inter_tap_stddev_ms: f64,
+    /// Minimum completed non-friend matches before evaluating win-rate anomalies.
+    pub win_rate_min_matches: u32,
+    /// Rolling win-rate threshold (`(0.5, 1.0]`) triggering statistical win-rate anomaly detection.
+    pub win_rate_anomaly_threshold: f64,
+    /// Minimum winning rounds before evaluating suspiciously fast average finish turns.
+    pub fast_finish_min_wins: u32,
+    /// Maximum average turns-to-win threshold triggering fast-finish anomaly detection.
+    pub fast_finish_max_avg_turns: f64,
+    /// Sliding window size (number of dealt rounds) for server CSPRNG chi-square health checks.
+    pub rng_health_window_deals: u32,
+    /// Pearson chi-square critical threshold for 4 tile colors (`df = 3`, `p < 0.001 ~ 16.27`).
+    pub rng_color_chi_square_critical: f64,
+    /// Pearson chi-square critical threshold for 13 tile numbers (`df = 12`, `p < 0.001 ~ 32.91`).
+    pub rng_number_chi_square_critical: f64,
+    /// Normalized account trust score (`[0.0, 1.0]`) at or below which Shadow Queue activates.
+    pub shadow_queue_enter_trust: f64,
+    /// Normalized account trust score (`[0.0, 1.0]`) required with clean matches to exit Shadow Queue.
+    pub shadow_queue_exit_trust: f64,
+    /// Normalized trust score recovered per clean online match (`(0.0, 1.0]`).
+    pub clean_match_trust_gain: f64,
+}
+
+impl Default for BotAnomalyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_timing_samples: 8,
+            min_timing_stddev_ms: 45.0,
+            max_fast_move_ratio: 0.65,
+            continuous_play_max_hours: 24,
+            continuous_play_break_mins: 30,
+            min_desktop_strokes: 6,
+            desktop_straightness_threshold: 0.985,
+            desktop_min_curvature_entropy: 0.25,
+            desktop_max_velocity_cv: 0.08,
+            desktop_zero_jitter_threshold: 0.80,
+            min_mobile_taps: 8,
+            mobile_min_spatial_entropy: 0.50,
+            mobile_max_exact_repeat_ratio: 0.75,
+            mobile_min_inter_tap_stddev_ms: 25.0,
+            win_rate_min_matches: 20,
+            win_rate_anomaly_threshold: 0.85,
+            fast_finish_min_wins: 8,
+            fast_finish_max_avg_turns: 4.0,
+            rng_health_window_deals: 100,
+            rng_color_chi_square_critical: 16.27,
+            rng_number_chi_square_critical: 32.91,
+            shadow_queue_enter_trust: 0.40,
+            shadow_queue_exit_trust: 0.75,
+            clean_match_trust_gain: 0.05,
+        }
+    }
+}
+
+/// Anti-cheat collusion detection, bot/anomaly detection, and shadow-queue settings (`[anti_cheat]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AntiCheatSection {
     /// Normalized collusion risk threshold (`(0.0, 1.0]`) triggering separation / shadow-queue routing.
     pub collusion_threshold: f64,
-    /// Enables isolated shadow-queue routing for accounts flagged for collusion/abuse.
+    /// Enables isolated shadow-queue routing for accounts flagged for bots/collusion/abuse.
     pub shadow_queue_enabled: bool,
     /// Consecutive clean matches required to recover full trust and leave shadow queue.
     pub trust_recovery_clean_matches: u32,
     /// Background `petgraph` collusion graph thresholds, weights, and scheduling parameters.
     #[serde(default)]
     pub collusion: CollusionConfig,
+    /// Bot/anomaly detection thresholds, RNG health checks, and self-healing trust policy.
+    #[serde(default)]
+    pub anomaly: BotAnomalyConfig,
 }
 
 impl Default for AntiCheatSection {
@@ -294,6 +386,7 @@ impl Default for AntiCheatSection {
             shadow_queue_enabled: true,
             trust_recovery_clean_matches: 15,
             collusion: CollusionConfig::default(),
+            anomaly: BotAnomalyConfig::default(),
         }
     }
 }
@@ -565,6 +658,71 @@ impl ServerConfig {
                 parse_env("LIBREOKEY_ANTI_CHEAT_COLLUSION_SEPARATION_TTL_HOURS", &val)?;
         }
 
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_ANOMALY_ENABLED") {
+            self.anti_cheat.anomaly.enabled =
+                parse_bool_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_ENABLED", &val)?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_ANOMALY_MIN_TIMING_SAMPLES") {
+            self.anti_cheat.anomaly.min_timing_samples =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_MIN_TIMING_SAMPLES", &val)?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_ANOMALY_MIN_TIMING_STDDEV_MS") {
+            self.anti_cheat.anomaly.min_timing_stddev_ms =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_MIN_TIMING_STDDEV_MS", &val)?;
+        }
+        if let Some(val) = non_empty(&lookup, "LIBREOKEY_ANTI_CHEAT_ANOMALY_MAX_FAST_MOVE_RATIO") {
+            self.anti_cheat.anomaly.max_fast_move_ratio =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_MAX_FAST_MOVE_RATIO", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_CONTINUOUS_PLAY_MAX_HOURS",
+        ) {
+            self.anti_cheat.anomaly.continuous_play_max_hours = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_CONTINUOUS_PLAY_MAX_HOURS",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_CONTINUOUS_PLAY_BREAK_MINS",
+        ) {
+            self.anti_cheat.anomaly.continuous_play_break_mins = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_CONTINUOUS_PLAY_BREAK_MINS",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_ENTER_TRUST",
+        ) {
+            self.anti_cheat.anomaly.shadow_queue_enter_trust = parse_env(
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_ENTER_TRUST",
+                &val,
+            )?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_EXIT_TRUST",
+        ) {
+            self.anti_cheat.anomaly.shadow_queue_exit_trust =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_EXIT_TRUST", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_CLEAN_MATCH_TRUST_GAIN",
+        ) {
+            self.anti_cheat.anomaly.clean_match_trust_gain =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_CLEAN_MATCH_TRUST_GAIN", &val)?;
+        }
+        if let Some(val) = non_empty(
+            &lookup,
+            "LIBREOKEY_ANTI_CHEAT_ANOMALY_RNG_HEALTH_WINDOW_DEALS",
+        ) {
+            self.anti_cheat.anomaly.rng_health_window_deals =
+                parse_env("LIBREOKEY_ANTI_CHEAT_ANOMALY_RNG_HEALTH_WINDOW_DEALS", &val)?;
+        }
+
         Ok(())
     }
 
@@ -706,6 +864,7 @@ impl ServerConfig {
         }
 
         validate_collusion_config(&self.anti_cheat.collusion)?;
+        validate_anomaly_config(&self.anti_cheat.anomaly)?;
 
         Ok(())
     }
@@ -803,6 +962,147 @@ fn validate_collusion_config(cfg: &CollusionConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_anomaly_config(cfg: &BotAnomalyConfig) -> Result<(), ConfigError> {
+    for (name, count) in [
+        (
+            "anti_cheat.anomaly.min_timing_samples",
+            cfg.min_timing_samples,
+        ),
+        (
+            "anti_cheat.anomaly.continuous_play_max_hours",
+            cfg.continuous_play_max_hours,
+        ),
+        (
+            "anti_cheat.anomaly.continuous_play_break_mins",
+            cfg.continuous_play_break_mins,
+        ),
+        (
+            "anti_cheat.anomaly.min_desktop_strokes",
+            cfg.min_desktop_strokes,
+        ),
+        ("anti_cheat.anomaly.min_mobile_taps", cfg.min_mobile_taps),
+        (
+            "anti_cheat.anomaly.win_rate_min_matches",
+            cfg.win_rate_min_matches,
+        ),
+        (
+            "anti_cheat.anomaly.fast_finish_min_wins",
+            cfg.fast_finish_min_wins,
+        ),
+        (
+            "anti_cheat.anomaly.rng_health_window_deals",
+            cfg.rng_health_window_deals,
+        ),
+    ] {
+        if count == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{name} must be greater than 0"
+            )));
+        }
+    }
+
+    for (name, value) in [
+        (
+            "anti_cheat.anomaly.min_timing_stddev_ms",
+            cfg.min_timing_stddev_ms,
+        ),
+        (
+            "anti_cheat.anomaly.desktop_min_curvature_entropy",
+            cfg.desktop_min_curvature_entropy,
+        ),
+        (
+            "anti_cheat.anomaly.desktop_max_velocity_cv",
+            cfg.desktop_max_velocity_cv,
+        ),
+        (
+            "anti_cheat.anomaly.mobile_min_spatial_entropy",
+            cfg.mobile_min_spatial_entropy,
+        ),
+        (
+            "anti_cheat.anomaly.mobile_min_inter_tap_stddev_ms",
+            cfg.mobile_min_inter_tap_stddev_ms,
+        ),
+        (
+            "anti_cheat.anomaly.fast_finish_max_avg_turns",
+            cfg.fast_finish_max_avg_turns,
+        ),
+        (
+            "anti_cheat.anomaly.rng_color_chi_square_critical",
+            cfg.rng_color_chi_square_critical,
+        ),
+        (
+            "anti_cheat.anomaly.rng_number_chi_square_critical",
+            cfg.rng_number_chi_square_critical,
+        ),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "{name} must be a finite positive number"
+            )));
+        }
+    }
+
+    for (name, ratio) in [
+        (
+            "anti_cheat.anomaly.max_fast_move_ratio",
+            cfg.max_fast_move_ratio,
+        ),
+        (
+            "anti_cheat.anomaly.desktop_straightness_threshold",
+            cfg.desktop_straightness_threshold,
+        ),
+        (
+            "anti_cheat.anomaly.desktop_zero_jitter_threshold",
+            cfg.desktop_zero_jitter_threshold,
+        ),
+        (
+            "anti_cheat.anomaly.mobile_max_exact_repeat_ratio",
+            cfg.mobile_max_exact_repeat_ratio,
+        ),
+        (
+            "anti_cheat.anomaly.clean_match_trust_gain",
+            cfg.clean_match_trust_gain,
+        ),
+    ] {
+        if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+            return Err(ConfigError::Validation(format!(
+                "{name} must be a finite number in (0.0, 1.0]"
+            )));
+        }
+    }
+
+    if !cfg.win_rate_anomaly_threshold.is_finite()
+        || cfg.win_rate_anomaly_threshold <= 0.5
+        || cfg.win_rate_anomaly_threshold > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.anomaly.win_rate_anomaly_threshold must be a finite number in (0.5, 1.0]"
+                .to_owned(),
+        ));
+    }
+
+    if !cfg.shadow_queue_enter_trust.is_finite()
+        || cfg.shadow_queue_enter_trust < 0.0
+        || cfg.shadow_queue_enter_trust >= 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.anomaly.shadow_queue_enter_trust must be a finite number in [0.0, 1.0)"
+                .to_owned(),
+        ));
+    }
+    if !cfg.shadow_queue_exit_trust.is_finite()
+        || cfg.shadow_queue_exit_trust <= cfg.shadow_queue_enter_trust
+        || cfg.shadow_queue_exit_trust > 1.0
+    {
+        return Err(ConfigError::Validation(
+            "anti_cheat.anomaly.shadow_queue_exit_trust must be a finite number in (shadow_queue_enter_trust, 1.0]"
+                .to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn default_supported_variants() -> Vec<VariantId> {
     vec![
         VariantId::new(VariantId::CLASSIC).expect("classic is a valid variant id"),
@@ -860,6 +1160,10 @@ mod tests {
         assert!(cfg.anti_cheat.collusion.enabled);
         assert_eq!(cfg.anti_cheat.collusion.min_shared_matches, 5);
         assert_eq!(cfg.anti_cheat.collusion.separation_ttl_hours, 168);
+        assert!(cfg.anti_cheat.anomaly.enabled);
+        assert_eq!(cfg.anti_cheat.anomaly.continuous_play_max_hours, 24);
+        assert_eq!(cfg.anti_cheat.anomaly.shadow_queue_enter_trust, 0.40);
+        assert_eq!(cfg.anti_cheat.anomaly.shadow_queue_exit_trust, 0.75);
     }
 
     #[test]
@@ -874,6 +1178,8 @@ mod tests {
         assert!(cfg.anti_cheat.collusion.enabled);
         assert_eq!(cfg.anti_cheat.collusion.analysis_interval_secs, 300);
         assert_eq!(cfg.anti_cheat.collusion.lookback_days, 30);
+        assert!(cfg.anti_cheat.anomaly.enabled);
+        assert_eq!(cfg.anti_cheat.anomaly.rng_health_window_deals, 100);
     }
 
     #[test]
@@ -897,6 +1203,10 @@ mod tests {
             [anti_cheat.collusion]
             min_shared_matches = 5
             weight_co_seating = 0.35
+
+            [anti_cheat.anomaly]
+            continuous_play_max_hours = 24
+            shadow_queue_enter_trust = 0.40
             "#,
         )
         .expect("inline TOML should parse");
@@ -945,6 +1255,23 @@ mod tests {
             ),
             ("LIBREOKEY_ANTI_CHEAT_COLLUSION_RING_CLUSTER_BOOST", "0.15"),
             ("LIBREOKEY_ANTI_CHEAT_COLLUSION_SEPARATION_TTL_HOURS", "72"),
+            ("LIBREOKEY_ANTI_CHEAT_ANOMALY_ENABLED", "false"),
+            (
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_CONTINUOUS_PLAY_MAX_HOURS",
+                "18",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_ENTER_TRUST",
+                "0.35",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_SHADOW_QUEUE_EXIT_TRUST",
+                "0.80",
+            ),
+            (
+                "LIBREOKEY_ANTI_CHEAT_ANOMALY_CLEAN_MATCH_TRUST_GAIN",
+                "0.08",
+            ),
         ]);
 
         cfg.apply_env_from(|k| env_map.get(k).map(|v| (*v).to_owned()))
@@ -981,6 +1308,11 @@ mod tests {
         assert_eq!(cfg.anti_cheat.collusion.weight_one_sided_loss, 0.30);
         assert_eq!(cfg.anti_cheat.collusion.ring_cluster_boost, 0.15);
         assert_eq!(cfg.anti_cheat.collusion.separation_ttl_hours, 72);
+        assert!(!cfg.anti_cheat.anomaly.enabled);
+        assert_eq!(cfg.anti_cheat.anomaly.continuous_play_max_hours, 18);
+        assert_eq!(cfg.anti_cheat.anomaly.shadow_queue_enter_trust, 0.35);
+        assert_eq!(cfg.anti_cheat.anomaly.shadow_queue_exit_trust, 0.80);
+        assert_eq!(cfg.anti_cheat.anomaly.clean_match_trust_gain, 0.08);
     }
 
     #[test]
@@ -1069,6 +1401,24 @@ mod tests {
 
         let mut cfg = ServerConfig::default();
         cfg.anti_cheat.collusion.ring_cluster_boost = 1.5;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_anomaly_thresholds() {
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.anomaly.shadow_queue_exit_trust = 0.30;
+        let err = cfg
+            .validate()
+            .expect_err("shadow_queue_exit_trust <= enter_trust must fail");
+        assert!(err.to_string().contains("shadow_queue_exit_trust"));
+
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.anomaly.win_rate_anomaly_threshold = 0.50;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = ServerConfig::default();
+        cfg.anti_cheat.anomaly.continuous_play_max_hours = 0;
         assert!(cfg.validate().is_err());
     }
 }

@@ -216,6 +216,15 @@ pub trait AuthStore: Send + Sync {
         account_id: Uuid,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<Option<SessionRecord>, AuthStoreError>>;
+
+    /// Updates `accounts.trust_score` (clamped to `[0.0, 1.0]`) and `accounts.is_shadow_queued`
+    /// for `account_id`, returning the updated [`AccountRecord`].
+    fn update_account_trust_state(
+        &self,
+        account_id: Uuid,
+        trust_score: f64,
+        is_shadow_queued: bool,
+    ) -> BoxFuture<'_, Result<AccountRecord, AuthStoreError>>;
 }
 
 /// Parameterized SQL statements executed by [`PostgresAuthStore`].
@@ -394,6 +403,25 @@ pub(crate) mod sql {
           AND expires_at > $2
         ORDER BY created_at DESC
         LIMIT 1
+    "#;
+
+    pub const UPDATE_ACCOUNT_TRUST_STATE: &str = r#"
+        UPDATE accounts
+        SET trust_score = $2,
+            is_shadow_queued = $3
+        WHERE id = $1
+        RETURNING
+            id,
+            username,
+            username_normalized,
+            password_hash,
+            recovery_code_hash,
+            device_fingerprint_hash,
+            last_active_at,
+            created_at,
+            trust_score,
+            is_shadow_queued,
+            clean_training_matches
     "#;
 }
 
@@ -704,6 +732,27 @@ impl AuthStore for PostgresAuthStore {
                 .fetch_optional(self.db.pool())
                 .await?;
             Ok(row.map(Into::into))
+        })
+    }
+
+    fn update_account_trust_state(
+        &self,
+        account_id: Uuid,
+        trust_score: f64,
+        is_shadow_queued: bool,
+    ) -> BoxFuture<'_, Result<AccountRecord, AuthStoreError>> {
+        Box::pin(async move {
+            let clamped = trust_score.clamp(0.0, 1.0);
+            let row = sqlx::query_as::<_, AccountRow>(sql::UPDATE_ACCOUNT_TRUST_STATE)
+                .bind(account_id)
+                .bind(clamped)
+                .bind(is_shadow_queued)
+                .fetch_optional(self.db.pool())
+                .await?;
+            let Some(account_row) = row else {
+                return Err(AuthStoreError::AccountNotFound);
+            };
+            Ok(account_row.into())
         })
     }
 }
@@ -1076,6 +1125,26 @@ impl AuthStore for InMemoryAuthStore {
             Ok(latest)
         })
     }
+
+    fn update_account_trust_state(
+        &self,
+        account_id: Uuid,
+        trust_score: f64,
+        is_shadow_queued: bool,
+    ) -> BoxFuture<'_, Result<AccountRecord, AuthStoreError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(account) = guard.accounts_by_id.get_mut(&account_id) else {
+                return Err(AuthStoreError::AccountNotFound);
+            };
+            account.trust_score = trust_score.clamp(0.0, 1.0);
+            account.is_shadow_queued = is_shadow_queued;
+            Ok(account.clone())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1101,6 +1170,7 @@ mod tests {
             sql::TOUCH_ACCOUNT_ACTIVITY,
             sql::PURGE_INACTIVE_ACCOUNTS,
             sql::INCREMENT_CLEAN_TRAINING_MATCHES,
+            sql::UPDATE_ACCOUNT_TRUST_STATE,
         ] {
             assert!(
                 query.contains("accounts"),
