@@ -153,4 +153,34 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn embedded_migrations_define_anomaly_shadow_queue_schema_and_indexes() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 3)
+            .expect("0003_anomaly_shadow_queue.sql must be embedded as version 3");
+        assert_eq!(migration.description.as_ref(), "anomaly shadow queue");
+
+        let sql = migration.sql.as_ref();
+        for required_table in [
+            "CREATE TABLE anti_cheat_events",
+            "CREATE TABLE account_trust_recovery",
+        ] {
+            assert!(
+                sql.contains(required_table),
+                "anomaly shadow queue migration must define `{required_table}`"
+            );
+        }
+
+        for required_index in [
+            "idx_anti_cheat_events_account_occurred_at",
+            "idx_anti_cheat_events_kind_occurred_at",
+        ] {
+            assert!(
+                sql.contains(required_index),
+                "anomaly shadow queue migration must define index `{required_index}`"
+            );
+        }
+    }
 }

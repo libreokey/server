@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use libreokey_server::app::{AppState, build_router};
 use libreokey_server::auth::{DEFAULT_CLEANUP_INTERVAL, spawn_inactive_account_cleanup};
-use libreokey_server::collusion::spawn_collusion_analysis_worker;
+use libreokey_server::collusion::spawn_collusion_analysis_worker_with_shadow_queue;
 use libreokey_server::config::ServerConfig;
 use libreokey_server::db::DatabasePool;
 use libreokey_server::tls;
@@ -73,9 +73,10 @@ async fn main() -> ExitCode {
 
     let collusion_handle = if config.anti_cheat.collusion.enabled {
         let mut collusion_shutdown_rx = shutdown_rx.clone();
-        Some(spawn_collusion_analysis_worker(
+        Some(spawn_collusion_analysis_worker_with_shadow_queue(
             Arc::clone(state.collusion_store()),
             Arc::clone(state.collusion_guard()),
+            Arc::clone(state.shadow_queue()),
             config.anti_cheat.clone(),
             async move {
                 let _ = collusion_shutdown_rx.wait_for(|&stopped| stopped).await;

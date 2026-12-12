@@ -22,6 +22,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::achievements::{AchievementService, DEFAULT_ACTIVE_WINDOW_DAYS};
+use crate::anti_cheat::ShadowQueueService;
 use crate::auth::AuthStore;
 use crate::collusion::{CollusionStore, extract_pair_events};
 use crate::config::ServerConfig;
@@ -71,6 +72,7 @@ struct MatchManagerInner {
     ranked_store: Option<Arc<dyn RankedStore>>,
     auth_store: Option<Arc<dyn AuthStore>>,
     collusion_store: Option<Arc<dyn CollusionStore>>,
+    shadow_queue: Option<Arc<ShadowQueueService>>,
     next_conn_id: AtomicU64,
     registry: Mutex<RegistryState>,
 }
@@ -242,6 +244,29 @@ impl MatchManager {
         auth_store: Option<Arc<dyn AuthStore>>,
         collusion_store: Option<Arc<dyn CollusionStore>>,
     ) -> Self {
+        Self::with_all_seams_and_anti_cheat(
+            config,
+            rng_provider,
+            achievements,
+            ranked_store,
+            auth_store,
+            collusion_store,
+            None,
+        )
+    }
+
+    /// Creates a [`MatchManager`] with every persistence and anti-cheat seam attached
+    /// (`RankedStore`, `AuthStore`, `CollusionStore`, and [`ShadowQueueService`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_seams_and_anti_cheat(
+        config: MatchManagerConfig,
+        rng_provider: Arc<dyn MatchRngProvider>,
+        achievements: Arc<AchievementService>,
+        ranked_store: Option<Arc<dyn RankedStore>>,
+        auth_store: Option<Arc<dyn AuthStore>>,
+        collusion_store: Option<Arc<dyn CollusionStore>>,
+        shadow_queue: Option<Arc<ShadowQueueService>>,
+    ) -> Self {
         Self {
             inner: Arc::new(MatchManagerInner {
                 config,
@@ -250,6 +275,7 @@ impl MatchManager {
                 ranked_store,
                 auth_store,
                 collusion_store,
+                shadow_queue,
                 next_conn_id: AtomicU64::new(1),
                 registry: Mutex::new(RegistryState::default()),
             }),
@@ -274,6 +300,11 @@ impl MatchManager {
     /// Returns the attached [`CollusionStore`], if configured.
     pub fn collusion_store(&self) -> Option<&Arc<dyn CollusionStore>> {
         self.inner.collusion_store.as_ref()
+    }
+
+    /// Returns the attached [`ShadowQueueService`], if configured.
+    pub fn shadow_queue(&self) -> Option<&Arc<ShadowQueueService>> {
+        self.inner.shadow_queue.as_ref()
     }
 
     /// Registers an authenticated account's live WebSocket session so newly popped ranked matches
@@ -313,6 +344,12 @@ impl MatchManager {
             return false;
         };
         !lock_session(&table).is_finished()
+    }
+
+    /// Returns the [`TableKind`] of `table_id` if that table exists in the active registry.
+    pub fn table_kind_of(&self, table_id: &TableId) -> Option<TableKind> {
+        let table = self.get_table(table_id)?;
+        Some(lock_session(&table).kind)
     }
 
     /// Creates a [`TableKind::Ranked`] match for `ladder`, seats all 4 players in exact
@@ -1174,6 +1211,18 @@ impl MatchManager {
                     );
                 }
             }
+        }
+
+        if let Some(shadow_queue) = self.inner.shadow_queue.as_ref()
+            && let Err(err) = shadow_queue
+                .record_completed_round(&completed, finished_at)
+                .await
+        {
+            warn!(
+                table_id = %completed.table_id,
+                error = %err,
+                "failed recording completed round for anti-cheat anomaly/recovery pipeline"
+            );
         }
 
         if completed.human_seats.is_empty() {

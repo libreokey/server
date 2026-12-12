@@ -126,6 +126,20 @@ pub trait RankedStore: Send + Sync {
         &self,
         query: LeaderboardQuery,
     ) -> BoxFuture<'_, Result<LeaderboardPage, RankedStoreError>>;
+
+    /// Synchronizes an account's `is_shadow_queued` flag for leaderboard filtering.
+    ///
+    /// PostgreSQL queries join `accounts.is_shadow_queued` directly so the production adapter is a
+    /// no-op, whereas [`InMemoryRankedStore`] updates its cached account profile so silent
+    /// leaderboard exclusion/restoration behaves identically in tests and in-memory deployments.
+    fn sync_account_shadow_queued(
+        &self,
+        account_id: Uuid,
+        is_shadow_queued: bool,
+    ) -> BoxFuture<'_, Result<(), RankedStoreError>> {
+        let _ = (account_id, is_shadow_queued);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Parameterized SQL statements executed by [`PostgresRankedStore`] against `0001_initial_schema.sql`.
@@ -722,6 +736,15 @@ impl RankedStore for InMemoryRankedStore {
                 total_eligible,
             })
         })
+    }
+
+    fn sync_account_shadow_queued(
+        &self,
+        account_id: Uuid,
+        is_shadow_queued: bool,
+    ) -> BoxFuture<'_, Result<(), RankedStoreError>> {
+        self.set_account_shadow_queued(account_id, is_shadow_queued);
+        Box::pin(async { Ok(()) })
     }
 }
 

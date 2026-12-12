@@ -18,7 +18,10 @@ use tracing::warn;
 use crate::achievements::{
     AchievementService, AchievementStore, InMemoryAchievementStore, PostgresAchievementStore,
 };
-use crate::anti_cheat::build_default_ranked_guard;
+use crate::anti_cheat::{
+    AntiCheatStore, InMemoryAntiCheatStore, PostgresAntiCheatStore, ShadowQueueService,
+    build_default_ranked_guard, telemetry_router,
+};
 use crate::auth::{AuthService, AuthStore, InMemoryAuthStore, PostgresAuthStore};
 use crate::collusion::{
     CollusionSeparationGuard, CollusionStore, InMemoryCollusionStore, PostgresCollusionStore,
@@ -102,6 +105,8 @@ pub struct AppState {
     ranked: Arc<RankedService>,
     collusion_store: Arc<dyn CollusionStore>,
     collusion_guard: Arc<CollusionSeparationGuard>,
+    anti_cheat_store: Arc<dyn AntiCheatStore>,
+    shadow_queue: Arc<ShadowQueueService>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -144,13 +149,22 @@ impl AppState {
         let collusion_store: Arc<dyn CollusionStore> =
             Arc::new(PostgresCollusionStore::new(db.clone()));
         let collusion_guard = Arc::new(CollusionSeparationGuard::new());
-        let matches = MatchManager::with_all_seams_and_collusion(
+        let anti_cheat_store: Arc<dyn AntiCheatStore> =
+            Arc::new(PostgresAntiCheatStore::new(db.clone()));
+        let shadow_queue = Arc::new(ShadowQueueService::new(
+            Arc::clone(auth.store()),
+            Some(Arc::clone(&ranked_store)),
+            Arc::clone(&anti_cheat_store),
+            config.anti_cheat.clone(),
+        ));
+        let matches = MatchManager::with_all_seams_and_anti_cheat(
             MatchManagerConfig::from_server_config(&config),
             Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
             Some(Arc::clone(&ranked_store)),
             Some(Arc::clone(auth.store())),
             Some(Arc::clone(&collusion_store)),
+            Some(Arc::clone(&shadow_queue)),
         );
         let ranked = default_ranked_service(
             ranked_store,
@@ -170,12 +184,14 @@ impl AppState {
             ranked,
             collusion_store,
             collusion_guard,
+            anti_cheat_store,
+            shadow_queue,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Constructs [`AppState`] without a database pool (reports [`DatabaseStatus::Unconfigured`])
-    /// using in-memory authentication, achievement, ranked, and collusion stores.
+    /// using in-memory authentication, achievement, ranked, collusion, and anti-cheat stores.
     pub fn without_database(config: Arc<ServerConfig>) -> Self {
         Self::with_probe(
             config,
@@ -184,7 +200,7 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and in-memory authentication,
-    /// achievement, ranked, and collusion stores for testing.
+    /// achievement, ranked, collusion, and anti-cheat stores for testing.
     pub fn with_probe(config: Arc<ServerConfig>, db_probe: Arc<dyn DatabaseProbe>) -> Self {
         let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryAuthStore::new());
         let auth = Arc::new(AuthService::new(auth_store, config.auth.clone()));
@@ -192,8 +208,8 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with a custom [`DatabaseProbe`] and custom [`AuthService`],
-    /// sharing in-memory [`AchievementService`], [`RankedStore`], and [`CollusionStore`] across
-    /// HTTP/WS and [`MatchManager`].
+    /// sharing in-memory [`AchievementService`], [`RankedStore`], [`CollusionStore`], and
+    /// [`ShadowQueueService`] across HTTP/WS and [`MatchManager`].
     pub fn with_auth(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -208,13 +224,21 @@ impl AppState {
         let ranked_store: Arc<dyn RankedStore> = Arc::new(InMemoryRankedStore::new());
         let collusion_store: Arc<dyn CollusionStore> = Arc::new(InMemoryCollusionStore::new());
         let collusion_guard = Arc::new(CollusionSeparationGuard::new());
-        let matches = MatchManager::with_all_seams_and_collusion(
+        let anti_cheat_store: Arc<dyn AntiCheatStore> = Arc::new(InMemoryAntiCheatStore::new());
+        let shadow_queue = Arc::new(ShadowQueueService::new(
+            Arc::clone(auth.store()),
+            Some(Arc::clone(&ranked_store)),
+            Arc::clone(&anti_cheat_store),
+            config.anti_cheat.clone(),
+        ));
+        let matches = MatchManager::with_all_seams_and_anti_cheat(
             MatchManagerConfig::from_server_config(&config),
             Arc::new(OsCsprngProvider),
             Arc::clone(&achievements),
             Some(Arc::clone(&ranked_store)),
             Some(Arc::clone(auth.store())),
             Some(Arc::clone(&collusion_store)),
+            Some(Arc::clone(&shadow_queue)),
         );
         let ranked = default_ranked_service(
             ranked_store,
@@ -239,8 +263,8 @@ impl AppState {
     /// Constructs [`AppState`] with custom [`DatabaseProbe`], [`AuthService`], and
     /// [`MatchManager`] instances (useful for deterministic or fast-timer integration tests).
     ///
-    /// Automatically shares the [`AchievementService`], [`RankedStore`], and [`CollusionStore`]
-    /// wired inside `matches`.
+    /// Automatically shares the [`AchievementService`], [`RankedStore`], [`CollusionStore`], and
+    /// [`ShadowQueueService`] wired inside `matches`.
     pub fn with_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -252,8 +276,9 @@ impl AppState {
     }
 
     /// Constructs [`AppState`] with explicit [`DatabaseProbe`], [`AuthService`],
-    /// [`AchievementService`], and [`MatchManager`] instances, reusing any [`RankedStore`] and
-    /// [`CollusionStore`] attached to `matches` (or creating fresh in-memory stores).
+    /// [`AchievementService`], and [`MatchManager`] instances, reusing any [`RankedStore`],
+    /// [`CollusionStore`], and [`ShadowQueueService`] attached to `matches` (or creating fresh
+    /// in-memory stores).
     pub fn with_all_services(
         config: Arc<ServerConfig>,
         db_probe: Arc<dyn DatabaseProbe>,
@@ -330,6 +355,14 @@ impl AppState {
         collusion_store: Arc<dyn CollusionStore>,
         collusion_guard: Arc<CollusionSeparationGuard>,
     ) -> Self {
+        let shadow_queue = matches.shadow_queue().cloned().unwrap_or_else(|| {
+            Arc::new(ShadowQueueService::in_memory(
+                Arc::clone(auth.store()),
+                Some(Arc::clone(ranked.store())),
+                config.anti_cheat.clone(),
+            ))
+        });
+        let anti_cheat_store = Arc::clone(shadow_queue.store());
         Self {
             config,
             db: None,
@@ -340,6 +373,8 @@ impl AppState {
             ranked,
             collusion_store,
             collusion_guard,
+            anti_cheat_store,
+            shadow_queue,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -382,6 +417,16 @@ impl AppState {
     /// Returns a reference to the live matchmaking [`CollusionSeparationGuard`].
     pub fn collusion_guard(&self) -> &Arc<CollusionSeparationGuard> {
         &self.collusion_guard
+    }
+
+    /// Returns a reference to the anti-cheat audit & trust-recovery store.
+    pub fn anti_cheat_store(&self) -> &Arc<dyn AntiCheatStore> {
+        &self.anti_cheat_store
+    }
+
+    /// Returns a reference to the bot/anomaly detection and self-healing [`ShadowQueueService`].
+    pub fn shadow_queue(&self) -> &Arc<ShadowQueueService> {
+        &self.shadow_queue
     }
 
     /// Returns the current number of active WebSocket connections.
@@ -483,13 +528,15 @@ pub struct ReadyResponse {
     pub database: DatabaseStatus,
 }
 
-/// Builds the Axum [`Router`] exposing `/healthz`, `/readyz`, `/ws`, and `/api/v1/ranked/...`.
+/// Builds the Axum [`Router`] exposing `/healthz`, `/readyz`, `/ws`, `/api/v1/ranked/...`,
+/// and `/api/v1/telemetry/match`.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/ws", get(ws_upgrade_handler))
         .merge(ranked_router())
+        .merge(telemetry_router())
         .with_state(state)
 }
 
